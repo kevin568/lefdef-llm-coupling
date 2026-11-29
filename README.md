@@ -28,6 +28,19 @@ parallel runs to other nets), coupled neighbours orange; click a picture to enla
 same pictures are also written as SVG files. The final layout keeps only reroutes that add no DRC violation (`--drc-relax none`); `--levels none,abstract` also shows a relaxed layout side by side (clashes with other cells' LEF pin / OBS abstracts tolerated, counted; candidates and LLM scores shared), each level's `final.def` and pictures in `out/<case>/demo/<level>/`; `--drc-relax X` shows only X. The pictures open in the browser at the end (firefox; `--no-open`: not). `python3 flow/demo.py` alone repeats the last demo (same layout and options; shows the kept results unless the flow code changed), `python3 flow/demo.py --show` only opens its pictures again. `--no-run`: only redraw; `--draw N`: at most N nets (default 8);
 `--rankers`: also show the LLM / heuristic / random comparison.
 
+## Probe: routing room and where reroutes lose it (`flow/probe.py`)
+
+```
+python3 flow/probe.py A.def TECH.lef CELLS.lef      # after run.py / demo.py, reads out/<case>/, reroutes nothing
+```
+
+Prints the layers and the via between every two adjacent layers (LEF, made from a VIARULE, the DEF's own, made from
+the cut layer, or none), how much track length per layer is still free for a new wire inside the block and what takes
+the rest, where each target net's wiring and coupling are by layer now and in the candidate reroutes, the new DRC of the
+candidates by kind and whether it sits at a pin or along the route, what happened to each net in the final layout, and
+a few observations; also in `out/<case>/probe/report.txt` and `probe.json`. run.py now records its setup in
+`out/<case>/case.json` for it.
+
 ## Coupling scan without OpenROAD (`flow/lite.py`)
 
 ```bash

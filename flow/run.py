@@ -1166,6 +1166,10 @@ def main():
         print(f'ERROR: {e}'); sys.exit(2)
     CU = 'um (proxy)' if case['rules'] == 'proxy' else 'fF'
     out = Path(ARGS.out or C.REPO / 'out' / ARGS.case).resolve(); out.mkdir(parents=True, exist_ok=True)
+    try:   # the setup this run uses (LEF copies, layers, router): read by flow/probe.py
+        (out / 'case.json').write_text(json.dumps(case, indent=1, default=str))
+    except (OSError, TypeError, ValueError):
+        pass
     # an output folder belongs to one set of inputs: finished stages are reused only for the same inputs
     fp = dict(def_sha256=C.sha256(case['def']), lef_sha256=[C.sha256(l) for l in case['lefs']], layers=case['layers'],
               rules_sha256='proxy' if case['rules'] == 'proxy' else C.sha256(case['rules']), nets=case.get('net_regex'), pool_nets=case.get('pool_nets'),
