@@ -517,6 +517,7 @@ class Router(object):
             tech.vias[best] = [(l, tuple(v / u for v in r)) for l, r in design.vias[best]]
             self.def_vias[(lo, hi)] = (best, use.get(best, 0))
         self.novia = {k for k in range(len(layers) - 1) if not tech.via_for(layers[k], layers[k + 1])}
+        self.ccnear, self.ccw = None, 0.   # optional coupling cost (ROUTER_CC_WEIGHT), set per net in route_net
 
     def _offset(self, l):
         T, D = self.T, self.D; u = D.dbu; R = T.routing[l]; p = self.pitch[l]; w = int(round(R['width'] * u))
@@ -620,6 +621,19 @@ class Router(object):
                 if ol == l:
                     self._mark(blocked[k], r, sp + hw - 1)
                     self._mark(viablk[k], r, sp + pad - 1)
+        # optional coupling cost (ROUTER_CC_WEIGHT > 0, default 0 = off): a step along a track that lies within 2
+        # pitches of another signal net's wire on the same layer costs that much more per pitch (the rule of the
+        # coupling proxy), so the route prefers free tracks and empty layers
+        self.ccw = float(__import__('os').environ.get('ROUTER_CC_WEIGHT', '0') or 0)
+        self.ccnear = None
+        if self.ccw > 0:
+            self.ccnear = np.zeros((L, nx, ny), bool)
+            for ol, r, _, kind, _, _ in D.obstacle_items(net):
+                if kind != 'net' or ol not in self.L:
+                    continue
+                k = self.L.index(ol)
+                g = int(round(2 * T.routing[ol]['pitch'] * u)) + int(round(T.routing[ol]['width'] * u / 2))
+                self._mark(self.ccnear[k], (r[0], r[1] - g, r[2], r[3] + g) if self.hor[k] else (r[0] - g, r[1], r[2] + g, r[3]), 0)
         # pin layer below the signal range: where the stack via's pad there keeps spacing to other shapes
         belowblk = np.zeros((nx, ny), bool)
         if self.below:
@@ -808,6 +822,8 @@ class Router(object):
                     if blocked[kk, ii, jj] and (kk, ii, jj) not in goal:
                         continue
                     c = (abs(X[ii] - X[i]) + abs(Y[jj] - Y[j])) / P * (1. if (di != 0) == hor else 3.)
+                    if self.ccnear is not None and self.ccnear[k, i, j] and self.ccnear[k, ii, jj]:
+                        c += self.ccw * (abs(X[ii] - X[i]) + abs(Y[jj] - Y[j])) / P
                 if gmask is not None and not gmask[ii, jj]:
                     c += 3.
                 ng = g + c
@@ -1217,7 +1233,117 @@ def cell_boxes(D):
     return D._cell_boxes
 
 
-PIN_LAYER_MODES = ('between-cells', 'all', 'keep')
+PIN_LAYER_MODES = ('between-cells', 'all', 'keep', 'trim-safe', 'trim')
+
+
+def trim_pin_layer(D, R, name, pcs, pins, min_gap=3, safe=False, tol=0):
+    """The net's long wires on the pin layer (the layer below the signal layers, e.g. M1) cut between their contact
+    points. On each wire a window (one via pad long on each side) is kept around every pin, via and short wire it
+    touches and every pin it stops just short of (within tol); a stretch between two windows, or past the last one, is
+    removed when it is at least min_gap pitches long and runs within 2 pitches of another net's wire on that layer (it
+    adds coupling there); the router then reconnects the pieces on the signal layers.
+    safe: a stretch is removed only between parts that each keep one of the net's own vias up to the signal layers, so
+    every part is reached from above where the layout already reaches it (no new pin access).
+    -> ({id(piece): [pieces that replace it]}, [(layer, rect) removed], stats)"""
+    T, u, low = D.tech, D.dbu, R.below
+    st = dict(gaps=0, um=0., wires=0)
+    if low is None:
+        return {}, [], st
+    P = T.routing[low]['pitch'] * u; gmin = min_gap * P; ccg = 2 * P
+    hw = int(round(T.routing[low]['width'] * u / 2))
+    vn = T.via_for(low, R.L[0])
+    pad = max([int(round(max(r[2] - r[0], r[3] - r[1]) * u / 2)) for l, r in T.vias.get(vn, []) if l == low] or [hw])
+    mg = max(1, int(round(T.mgrid * u)))
+    other = [r for l, r, _, k, _, _ in D.obstacle_items(name) if l == low and k == 'net']
+    pinsh = [sh for _, ss in pins for sh in ss if sh[0] == low]
+    sigs = set(R.L)
+    near = lambda a, b: (a[0] == b[0] and a[1][0] - tol <= b[1][2] and b[1][0] - tol <= a[1][2]
+                         and a[1][1] - tol <= b[1][3] and b[1][1] - tol <= a[1][3])
+    segs = [q for q in pcs if q['kind'] == 'seg' and q['layer'] == low]
+    long_ids = {id(q) for q in segs if q['length'] >= gmin}
+    out, cut = {}, []
+    for p in segs:
+        if id(p) not in long_ids:
+            continue
+        x1, y1, x2, y2 = p['shapes'][0][1]
+        hor = (x2 - x1) >= (y2 - y1)
+        A0, A1 = (x1, x2) if hor else (y1, y2)
+        C0, C1 = (y1, y2) if hor else (x1, x2)
+        S = (low, (x1, y1, x2, y2))
+        anc = []
+
+        def add(r, up):
+            a, b = (r[0], r[2]) if hor else (r[1], r[3])
+            a, b = max(a, A0), min(b, A1)
+            if a <= b:
+                anc.append([max(A0, a - pad), min(A1, b + pad), up])
+        for q in pcs:
+            if q is p or (q['kind'] == 'seg' and q['layer'] == low and id(q) in long_ids):
+                continue
+            for ql, qr in q['shapes']:
+                if ql == low and _touch(S, (ql, qr)):
+                    add(qr, q['kind'] == 'via' and any(l in sigs for l, _ in q['shapes'])); break
+        for sh in pinsh:
+            if _touch(S, sh) or (tol and near(S, sh)):
+                add(sh[1], False)
+
+        def couples(a, b):   # the stretch [a, b] is long enough and runs next to another net's wire on this layer
+            if b - a < gmin:
+                return False
+            for o in other:
+                oa, ob = (o[0], o[2]) if hor else (o[1], o[3])
+                oc0, oc1 = (o[1], o[3]) if hor else (o[0], o[2])
+                if (ob - oa) < (oc1 - oc0) or min(b, ob) - max(a, oa) <= 0:
+                    continue
+                if 0 < max(oc0 - C1, C0 - oc1) <= ccg:
+                    return True
+            return False
+        anc.sort()
+        win = []
+        for a, b, up in anc:
+            if win and a - win[-1][1] < gmin:   # too short to remove: the stretch stays
+                win[-1][1] = max(win[-1][1], b); win[-1][2] = win[-1][2] or up
+            else:
+                win.append([a, b, up])
+        if not win:   # no pin, via or short wire on it: a trunk between other wires, removed when it couples
+            if couples(A0, A1):
+                out[id(p)] = []; cut.append(S); st['gaps'] += 1; st['um'] += (A1 - A0) / u; st['wires'] += 1
+            continue
+        merged = [list(win[0])]
+        for k, w in enumerate(win[1:], 1):
+            prev = merged[-1]
+            rm = couples(prev[1], w[0])
+            if rm and safe:
+                rm = prev[2] and any(x[2] for x in win[k:])
+            if rm:
+                merged.append(list(w))
+            else:
+                prev[1] = w[1]; prev[2] = prev[2] or w[2]
+        if not couples(A0, merged[0][0]):
+            merged[0][0] = A0
+        if not couples(merged[-1][1], A1):
+            merged[-1][1] = A1
+        if len(merged) == 1 and merged[0][0] == A0 and merged[0][1] == A1:
+            continue
+        new, kept_iv = [], []
+        c = (C0 + C1) // 2
+        for a, b, _ in merged:
+            if b - a < 2 * hw + mg:
+                b = min(A1, a + 2 * hw + mg); a = max(A0, b - 2 * hw - mg)
+            a0 = int(round((a + hw) / float(mg))) * mg; b0 = int(round((b - hw) / float(mg))) * mg
+            if b0 <= a0:
+                b0 = a0 + mg
+            pts = [(a0, c), (b0, c)] if hor else [(c, a0), (c, b0)]
+            rect = (a0 - hw, C0, b0 + hw, C1) if hor else (C0, a0 - hw, C1, b0 + hw)
+            new.append(dict(kind='seg', layer=low, pts=pts, length=b0 - a0, shapes=[(low, rect)]))
+            kept_iv.append((a0 - hw, b0 + hw))
+        cur = A0
+        for a, b in kept_iv + [(A1, A1)]:
+            if a > cur:
+                cut.append((low, (cur, C0, a, C1) if hor else (C0, cur, C1, a))); st['gaps'] += 1; st['um'] += (a - cur) / u
+            cur = max(cur, b)
+        out[id(p)] = new; st['wires'] += 1
+    return out, cut, st
 
 
 def split_terminals(D, R, name, min_pitches=3, pin_layer='keep'):
@@ -1244,7 +1370,12 @@ def split_terminals(D, R, name, min_pitches=3, pin_layer='keep'):
     long_ = lambda p: p['kind'] == 'seg' and p['length'] >= min_pitches * T.routing[p['layer']]['pitch'] * D.dbu and (
         p['layer'] in sig or (low is not None and p['layer'] == low and (pin_layer == 'all' or not inside(p)) and not joins(p)))
     nlow = sum(1 for p in pcs if low is not None and p['kind'] == 'seg' and p['layer'] == low and long_(p))
-    keep = [p for p in pcs if p['kind'] != 'via' and not long_(p)]
+    # trim / trim-safe: the pin-layer wires are cut between their contact points (trim_pin_layer)
+    trimmed, tst = {}, None
+    if pin_layer in ('trim', 'trim-safe') and R.below:
+        trimmed, _, tst = trim_pin_layer(D, R, name, pcs, pins, min_pitches, pin_layer == 'trim-safe', tol)
+    keep = [p for p in pcs if p['kind'] != 'via' and not long_(p) and id(p) not in trimmed]
+    keep += [q for v in trimmed.values() for q in v]
     base = [sh for p in keep for sh in p['shapes']] + [sh for _, s in pins for sh in s]
     keep += [p for p in pcs if p['kind'] == 'via' and any(_touch(a, b) for a in p['shapes'] for b in base)]
     items = [('pin', k, s) for k, (_, s) in enumerate(pins)] + [('piece', k, p['shapes']) for k, p in enumerate(keep)]
@@ -1285,6 +1416,8 @@ def split_terminals(D, R, name, min_pitches=3, pin_layer='keep'):
     return terms, out, (f'kept {len(kept)} of {len(pcs)} wiring pieces (those < {min_pitches} pitches), {len(terms)} parts to connect'
                         + (f'; {nlow} long segment(s) on the pin layer {low} removed ({pin_layer}) and reconnected on the signal layers'
                            if nlow else '')
+                        + (f'; pin layer {R.below} trimmed ({pin_layer}): {tst["gaps"]} stretch(es) on {tst["wires"]} wire(s) removed, '
+                           f'{tst["um"]:.3f} um, reconnected on the signal layers' if tst and tst['gaps'] else '')
                         + (f'; {sn} pin(s) taken as connected by their own wiring that stops within {tol / D.dbu:g} um of '
                            'the LEF pin (abstract does not match the layout)' if sn else ''))
 
@@ -1300,14 +1433,15 @@ def route_one(D, R, name, g, mode, logl):
         if mode == 'full':
             raise
         errs = []; last = None; cands = [getattr(e1, 'pin', None), getattr(e1, 'also', None)]
-        pl = __import__('os').environ.get('ROUTER_PIN_LAYER', 'between-cells').strip() or 'between-cells'
-        pl = pl if pl in PIN_LAYER_MODES else 'between-cells'
-        # the pin-layer wiring rerouted first (when asked); if no route is found that way, kept as it is
-        tries = [(p, mp) for p in dict.fromkeys([pl, 'keep']) for mp in (3, 8, 20)] if R.below else [('keep', mp) for mp in (3, 8, 20)]
+        # ROUTER_PIN_LAYER: the ways to treat the pin-layer wiring, tried in this order (comma list); if no route is
+        # found any of those ways, it is kept as it is
+        pls = [x.strip() for x in __import__('os').environ.get('ROUTER_PIN_LAYER', 'trim').split(',') if x.strip() in PIN_LAYER_MODES]
+        tries = [(p, mp) for p in dict.fromkeys(pls + ['keep']) for mp in (3, 8, 20)] if R.below else [('keep', mp) for mp in (3, 8, 20)]
         for pm, mp in tries:   # keep the short pieces first; if that fails, keep longer ones (less is rerouted)
             try:
                 terms, kept, how = split_terminals(D, R, name, mp, pm)
                 pieces, shapes = R.route_net(name, g, terms=terms)
+                how = f'pin layer {pm}: {how}'
                 break
             except RuntimeError as e2:
                 errs.append(f'keeping pieces < {mp} pitches (pin layer: {pm}): {e2}'); last = e2 if getattr(e2, 'pin', None) else last

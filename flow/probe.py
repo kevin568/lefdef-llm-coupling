@@ -156,6 +156,51 @@ def coupling_by_layer(geo, net, boxes=None, inside=None):
     return out
 
 
+def _minus(rect, cuts):
+    """parts of a wire rectangle outside the cut rectangles (along its long side)"""
+    hor = (rect[2] - rect[0]) >= (rect[3] - rect[1])
+    a0, a1 = (rect[0], rect[2]) if hor else (rect[1], rect[3])
+    iv = sorted((max(a0, (c[0] if hor else c[1])), min(a1, (c[2] if hor else c[3]))) for c in cuts
+                if c[0] < rect[2] and rect[0] < c[2] and c[1] < rect[3] and rect[1] < c[3])
+    out, cur = [], a0
+    for a, b in iv:
+        if a > cur:
+            out.append((cur, a))
+        cur = max(cur, b)
+    if cur < a1:
+        out.append((cur, a1))
+    return [((a, rect[1], b, rect[3]) if hor else (rect[0], a, rect[2], b)) for a, b in out]
+
+
+def trim_ceiling(D, R, geo, nets, low, sc):
+    """{net: dict(low=pin-layer coupling now, trim-safe / trim = dict(removed, gaps, um))}: the pin-layer coupling each
+    target net would lose if its pin-layer wires were trimmed (router.trim_pin_layer, 3 pitches) and nothing replaced
+    them -- the most a trim can gain for that net alone"""
+    import os
+    tol = int(round(float(os.environ.get('ROUTER_PIN_SNAP', '0.35')) * D.dbu))
+    out = {}
+    for n in nets:
+        if n not in D.nets or n not in geo['nets']:
+            continue
+        pcs = D.net_pieces(n)
+        pins = [((i, p), D.pin_shapes(i, p)) for i, p in D.nets[n]['conns']]
+        pins = [x for x in pins if x[1]]
+        now = coupling_by_layer(geo, n).get(low, 0.)
+        x = dict(low=now)
+        for mode in ('trim-safe', 'trim'):
+            _, cut, st = RT.trim_pin_layer(D, R, n, pcs, pins, 3, mode == 'trim-safe', tol)
+            cuts = [tuple(v * sc for v in r) for l, r in cut]
+            shapes = []
+            for s_ in geo['nets'][n]['shapes']:
+                if s_['layer'] != low or not cuts:
+                    shapes.append(s_); continue
+                shapes += [dict(s_, rect=list(r)) for r in _minus(s_['rect'], cuts)]
+            g2 = dict(geo, nets=dict(geo['nets'])); g2['nets'][n] = dict(geo['nets'][n], shapes=shapes)
+            x[mode] = dict(removed=now - coupling_by_layer(g2, n).get(low, 0.), gaps=st['gaps'], um=st['um'])
+        out[n] = x
+    return out
+
+
 def pct_str(d, tot=None, top=4):
     tot = tot if tot is not None else sum(d.values())
     if not tot:
@@ -349,11 +394,25 @@ def report(name, out, case):
                   for m in M if m.get('dir')]
     say('\n=== 3. target nets: wiring and coupling by layer, now and in the candidate reroutes ===')
     two = [m for m in M if m.get('variants')]
-    if two:
-        pl = [m for m in two if m.get('pin_layer') not in (None, 'keep')]
-        say('  each tree routed twice (pin-layer wiring kept / rerouted): the rerouted one is better for %d of %d trees '
-            '(valid %d vs %d)' % (len(pl), len(two), sum(1 for m in two for v in m['variants'] if v['pin_layer'] != 'keep' and v['valid']),
-                                  sum(1 for m in two for v in m['variants'] if v['pin_layer'] == 'keep' and v['valid'])))
+    var_stats = {}
+    if two:   # every tree routed several ways (s4 variants): what each way did and how often it gave the best route
+        lab = lambda pm, w: (pm or 'keep') + ('+cc%g' % w if w else '')
+        for m in two:
+            best = lab(m.get('pin_layer'), m.get('cc_weight', 0.))
+            for v in m['variants']:
+                k = lab(v.get('pin_layer'), v.get('cc_weight', 0.))
+                x = var_stats.setdefault(k, dict(routes=0, valid=0, valid_none=0, best=0, fell_back=0, trimmed=0, trim_um=0., cc=0.))
+                x['routes'] += 1; x['valid'] += bool(v.get('valid'))
+                x['valid_none'] += bool((v.get('valid_by_level') or {}).get('none'))
+                x['best'] += k == best
+                x['fell_back'] += v.get('pin_layer') not in (None, 'keep') and v.get('pin_layer_used') == 'keep'
+                x['trimmed'] += (v.get('trim_um') or 0) > 0; x['trim_um'] += v.get('trim_um') or 0.
+                x['cc'] += v.get('net_cc_after_fF') or 0.
+        say('  each tree routed %d ways; per way: routes, valid (this level / none), best route of its tree, fell back to '
+            'keeping M1, trimmed M1, coupling of the net summed over the trees:' % len(var_stats))
+        for k, x in sorted(var_stats.items()):
+            say('    %-16s %4d routes  valid %4d / %4d  best %4d  fell back %4d  trimmed %4d (%.1f um)  coupling %8.1f'
+                % (k, x['routes'], x['valid'], x['valid_none'], x['best'], x['fell_back'], x['trimmed'], x['trim_um'], x['cc']))
     nets_out = {}
     tot_now = {}; tot_new = {}
     for n in tnets:
@@ -392,6 +451,25 @@ def report(name, out, case):
         say('  coupling of the target nets on the pin layer %s: %.1f of %.1f um (%.0f%%); of that, inside one cell %.0f%%, '
             'between cells %.0f%%' % (low, low_tot, cc_all, 100. * low_tot / cc_all, 100. * low_in / max(low_tot, 1e-9),
                                      100. * (low_tot - low_in) / max(low_tot, 1e-9)))
+
+    # how much of the pin-layer coupling a trim could remove at most (each target net trimmed alone, original layout)
+    trim_cap = {}
+    if low:
+        try:
+            trim_cap = trim_ceiling(D, R, geo0, tnets, low, sc)
+        except Exception as e:   # noqa: BLE001
+            say('  (M1 trim estimate failed: %s)' % str(e)[:200])
+    if trim_cap:
+        tl = sum(x['low'] for x in trim_cap.values())
+        for mode in ('trim-safe', 'trim'):
+            rm = sum(x[mode]['removed'] for x in trim_cap.values())
+            say('  %s could remove at most %.1f of the %.1f um coupling the target nets have on %s (%.0f%%; each net trimmed '
+                'alone, %d stretch(es), %.1f um of wire)' % (mode, rm, tl, low, 100. * rm / max(tl, 1e-9),
+                                                             sum(x[mode]['gaps'] for x in trim_cap.values()),
+                                                             sum(x[mode]['um'] for x in trim_cap.values())))
+        say('    per net (%s coupling -> after trim-safe / trim): ' % low + ', '.join(
+            '%s %.1f -> %.1f / %.1f' % (clean(n)[:12], x['low'], x['low'] - x['trim-safe']['removed'], x['low'] - x['trim']['removed'])
+            for n, x in sorted(trim_cap.items(), key=lambda kv: -kv[1]['low'])[:13]))
 
     # 4. why candidates are not valid
     say('\n=== 4. new DRC in the candidate reroutes, by kind and where (counted once per candidate and kind) ===')
@@ -481,14 +559,20 @@ def report(name, out, case):
             % (k0, s0['cands'], nc_all, 100. * s0['pin'] / max(1, s0['pin'] + s0['route'])))
     if low and cc_all and low_tot / cc_all > .5:
         say("  - %.0f%% of the target nets' coupling is on the pin layer %s (%.0f%% of it between cells): a reroute changes it "
-            "only when that wiring is rerouted too (run.py --pin-layer between-cells, the default, or all)"
+            "only when that wiring is trimmed or rerouted too (run.py --pin-layer trim-safe,trim, the default)"
             % (100. * low_tot / cc_all, low, 100. * (low_tot - low_in) / max(low_tot, 1e-9)))
-    say('  - the router cost is length (wrong direction x3, via 4, off the chosen tree +3); it has no cost for running next to'
-        ' another net, so coupling is lowered only through which tree is chosen')
+    ccw = sorted({v.get('cc_weight', 0.) for m in M for v in (m.get('variants') or [m])})
+    if any(ccw):
+        say('  - the router cost is length (wrong direction x3, via 4, off the chosen tree +3) plus, in the routes made with '
+            '--cc-weight, that weight per pitch run within 2 pitches of another net (weights %s)' % ', '.join('%g' % w for w in ccw))
+    else:
+        say('  - the router cost is length (wrong direction x3, via 4, off the chosen tree +3); it has no cost for running next to'
+            ' another net, so coupling is lowered only through which tree is chosen')
     d = out / 'probe'; d.mkdir(parents=True, exist_ok=True)
     (d / 'report.txt').write_text('\n'.join(OUT) + '\n')
     (d / 'probe.json').write_text(json.dumps(dict(case=name, layers=case['layers'], vias=vias, room=room, nets=nets_out, inputs=sec0,
                                                   pin_layer_coupling=dict(layer=low, total=low_tot, inside_cells=low_in),
+                                                  variants=var_stats, trim_ceiling=trim_cap,
                                                   drc=stat, drc_layers=byl, reroute_wire_by_layer=tot_new,
                                                   wire_now_by_layer=tot_now), indent=1, default=str))
     print('\nfull report: %s' % (d / 'report.txt'))

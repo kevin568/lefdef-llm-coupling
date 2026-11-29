@@ -42,8 +42,10 @@ a few observations; also in `out/<case>/probe/report.txt` and `probe.json`. run.
 `out/<case>/case.json` for it, and prints the probe at the end of every built-in-router run (`--no-probe`: not; demo.py
 does not). It starts with the cut layers of the technology LEF (WIDTH, SPACING, ENCLOSURE, LEF58 properties, the LEF
 text of two of them), the via the flow uses on each and how it was made, and the files next to the inputs that define
-vias; and it splits the target nets' coupling on the pin layer (below the signal layers) into inside one cell / between
-cells.
+vias; it splits the target nets' coupling on the pin layer (below the signal layers) into inside one cell / between
+cells, tells per routing way (kept / trimmed / with the coupling cost) how many routes were valid, gave the best route of
+their tree or fell back to keeping the wiring, and estimates how much of the pin-layer coupling a trim could remove at
+most (each target net trimmed alone, nothing put in its place).
 
 ## Coupling scan without OpenROAD (`flow/lite.py`)
 
@@ -166,12 +168,25 @@ What is decided for you (each can be overridden):
   The note at the start of a run says how each one was made; `final.def` defines the ones it uses in its VIAS, so it
   reads with the original LEFs. These vias are not from the PDK: check them with your DRC before using the layout.
 - **Pin-layer wiring** (`--pin-layer`, built-in router): when a net keeps its pin access (cell abstracts that do not
-  match the layout), its long wires on the layer below the signal layers (e.g. M1) used to stay as they were, so the
-  coupling there could not change. `between-cells` (default) removes those that do not lie inside one cell and
-  reconnects them on the signal layers (wiring inside a cell and wires that join a mismatched pin stay); `all` removes
-  every long wire there; `keep` the old way. Every candidate tree is routed both ways (kept / rerouted) and the better
-  measured route counts for that tree (valid first, then U); the final layout reroutes the tree the same way. s4 takes
-  about twice as long; `--pin-layer keep` routes once. If no route is found with them removed, they are kept.
+  match the layout), its wires on the layer below the signal layers (e.g. M1) used to stay as they were, so the
+  coupling there could not change. `trim` cuts each such wire between its contact points (a window one via pad long
+  around every pin, via or stub it touches) and removes the stretches of at least 3 pitches that run within 2 pitches
+  of another net there; the router reconnects the pieces on the signal layers. `trim-safe` removes a stretch only
+  between parts that each keep one of the net's own vias up, so no new pin access is needed. `between-cells` / `all`
+  remove whole long wires (not inside one cell / every one); `keep` the old way. Every candidate tree is routed with
+  the wiring kept and once per listed way (default `trim-safe,trim`, so s4 takes about three times as long) and the
+  best measured route counts for that tree (valid first, then U); the final layout reroutes the tree the same way. A
+  way that finds no route falls back to keeping the wiring (the probe counts how often). A net that cannot be rerouted
+  at all with its wiring kept (e.g. all of it on the pin layer) is tried trimmed in the router-default reroute too.
+- **Router coupling cost** (`--cc-weight W`, built-in router, default 0 = off): each pitch of new wire that runs within
+  2 pitches of another net on the same layer costs W more, so routes prefer free tracks and empty layers. A comma list
+  routes every tree once per weight. Off by default: the tree (topology) the LLM picks is what lowers coupling.
+- **Several ways in one go** (`python3 flow/sweep.py A.def TECH.lef CELLS.lef [run.py options]`): runs the flow with
+  the pin-layer wiring kept, trim-safe, trim with the router coupling cost, the trim way picked by the heuristic and at
+  random, and trim picked by the LLM, at `--drc-relax none` and `spacing` (`--levels`), on the same output folder, so
+  stages and routes made the same way are reused. Each way's results go to `out/<case>/sweep/<way>__<level>/`, the
+  comparison table to `out/<case>/sweep/sweep.txt`; the last way (trim, LLM, the first level) is left in the output
+  folder with its final layout, and the probe is printed after it. `--only keep,trim` runs some ways only.
 - **LLM scores** are kept in `out/<case>/llm_cache.json` (per adapter): a rerun with the same candidate trees does
   not wait for the LLM again. A route left by an interrupted run is reused only if it was made the same way (router
   code, settings, layout, tree; `job.json` in its folder).
