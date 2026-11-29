@@ -299,7 +299,7 @@ def pick_mimcap(lefs):
 
 
 # ---------------------------------------------------------------- fixed vias for cut layers with only via rules
-def add_default_vias(lefs):
+def add_default_vias(lefs, def_file=None):
     """The old detailed router needs at least one fixed VIA per cut layer between two metal layers (DRT-0233
     "V1 does not have any vias"); LEFs that give only VIARULE ... GENERATE for a cut layer get, in a copy of the
     technology LEF, one fixed VIA <rule>_FLOW DEFAULT built from that rule: its cut RECT, and the bottom / top
@@ -351,40 +351,18 @@ def add_default_vias(lefs):
             lines.append(f'    RECT {x1 - ex:g} {y1 - ey:g} {x2 + ex:g} {y2 + ey:g} ;')
         lines.append(f'END {b.group(2)}_FLOW\n')
         new.append('\n'.join(lines)); made.append(f'{b.group(2)}({cut[0]})'); fixed_cuts.add(cut[0])
-    # a cut layer between two routing layers with neither a fixed VIA nor a usable VIARULE GENERATE: a via made from
-    # the cut layer itself (WIDTH = cut size, ENCLOSURE BELOW / ABOVE = metal overhang, metal at least the routing
-    # WIDTH); named <cut>_SYN so the router prefers real vias (the LEF's, then the design's own DEF vias) over it
-    body = {m.group(1): m.group(2) for m in re.finditer(r'^[ \t]*LAYER[ \t]+(\S+)[ \t]*\r?\n(.*?)^[ \t]*END[ \t]+\1\b', t, re.M | re.S)}
-
-    def num(pat, s, k=1):
-        m = re.search(pat, s, re.M)
-        return [float(v) for v in m.groups()[:k]] if m else None
+    # a cut layer between two routing layers with neither a fixed VIA nor a usable VIARULE GENERATE: a via made by the
+    # flow (cut_layer_vias), named <cut>_SYN so the router prefers real vias (the LEF's, then the design's own DEF
+    # vias) over it
     syn = []
-    for i, c in enumerate(order):
-        if types.get(c) != 'CUT' or c in fixed_cuts:
+    for c, v in cut_layer_vias(t, def_file).items():
+        if c in fixed_cuts or not v.get('rects'):
             continue
-        lo = next((x for x in reversed(order[:i]) if types.get(x) in ('ROUTING', 'MASTERSLICE')), None)
-        hi = next((x for x in order[i + 1:] if types.get(x) in ('ROUTING', 'MASTERSLICE')), None)
-        if types.get(lo) != 'ROUTING' or types.get(hi) != 'ROUTING' or lo in mim or hi in mim or c in mim:
-            continue
-        w = num(r'^\s*WIDTH\s+([\d.]+)\s*;', body.get(c, ''))
-        if not w:
-            continue
-        h = w[0] / 2.
-        both = num(r'^\s*ENCLOSURE\s+([\d.]+)\s+([\d.]+)\s*;', body[c], 2) or [0., 0.]
-        enc = {'BELOW': num(r'^\s*ENCLOSURE\s+BELOW\s+([\d.]+)\s+([\d.]+)', body[c], 2) or both,
-               'ABOVE': num(r'^\s*ENCLOSURE\s+ABOVE\s+([\d.]+)\s+([\d.]+)', body[c], 2) or both}
-        lines = [f'VIA {c}_SYN DEFAULT']
-        for name, side in ((lo, 'BELOW'), (c, None), (hi, 'ABOVE')):
-            lines.append(f'  LAYER {name} ;')
-            if side is None:
-                lines.append(f'    RECT {-h:g} {-h:g} {h:g} {h:g} ;')
-                continue
-            mw = (num(r'^\s*WIDTH\s+([\d.]+)\s*;', body.get(name, '')) or [0.])[0] / 2.
-            ex, ey = max(h + enc[side][0], mw), max(h + enc[side][1], mw)
-            lines.append(f'    RECT {-ex:g} {-ey:g} {ex:g} {ey:g} ;')
+        lines = [f'VIA {c}_SYN DEFAULT', f'  # flow-made via: {v["how"]}']
+        for name, r in v['rects']:
+            lines += [f'  LAYER {name} ;', f'    RECT {r[0]:g} {r[1]:g} {r[2]:g} {r[3]:g} ;']
         lines.append(f'END {c}_SYN\n')
-        new.append('\n'.join(lines)); syn.append(f'{c}_SYN({lo}-{hi})'); fixed_cuts.add(c)
+        new.append('\n'.join(lines)); syn.append(f'{c}_SYN({v["below"]}-{v["above"]}: {v["how"]})'); fixed_cuts.add(c)
     if not new:
         return lefs, []
     k = t.rfind('\nEND LIBRARY')
@@ -395,7 +373,169 @@ def add_default_vias(lefs):
         notes.append(f'{len(made)} cut layer(s) have only via rules, no fixed via (the router needs one: DRT-0233): '
                      f'a fixed via is made from each rule ({", ".join(made[:8])})')
     if syn:
-        notes.append(f'{len(syn)} cut layer(s) have no via at all in the LEF (no VIA, no usable VIARULE GENERATE): a via is '
-                     f'made from the cut layer WIDTH / ENCLOSURE ({", ".join(syn[:8])}); routes use the vias of the '
-                     'design itself (DEF VIAS) first where there are some')
+        notes.append(f'{len(syn)} cut layer(s) have no via at all in the LEF (no VIA, no usable VIARULE GENERATE): the flow '
+                     f'makes one ({"; ".join(syn[:10])}); routes use the vias of the design itself (DEF VIAS) first where '
+                     'there are some')
     return lefs, notes
+
+
+# ---------------------------------------------------------------- vias made from the cut layer rules
+def _lef58(body, prop):
+    """the text of PROPERTY <prop> "..." ; (it may span lines)"""
+    m = re.search(r'PROPERTY\s+' + prop + r'\s+"(.*?)"\s*;', body, re.S)
+    return m.group(1) if m else ''
+
+
+def _enclosure(body, cls, side):
+    """(kind, a, b) of the cut layer's metal overhang on one side (BELOW / ABOVE), from ENCLOSURE or LEF58_ENCLOSURE;
+    kind 'ov' (two overhangs, either way round), 'endside' (along the metal, across it) or 'hv' (x, y); None if none.
+    Statements without a WIDTH / LENGTH / EOL condition are preferred (they hold for a plain wire)."""
+    stm = re.findall(r'^\s*(ENCLOSURE\b[^;]*);', body, re.M)
+    stm += [s.strip() for s in _lef58(body, 'LEF58_ENCLOSURE').split(';') if s.strip().startswith('ENCLOSURE')]
+    best = None
+    for s in stm:
+        m = re.search(r'\bCUTCLASS\s+(\S+)', s)
+        if m and cls and m.group(1) != cls:
+            continue
+        sd = 'BELOW' if re.search(r'\bBELOW\b', s) else 'ABOVE' if re.search(r'\bABOVE\b', s) else None
+        if sd not in (None, side):
+            continue
+        m = re.search(r'\bEND\s+([\d.]+)\s+SIDE\s+([\d.]+)', s)
+        hv = re.search(r'\bHORIZONTAL\s+([\d.]+)\s+VERTICAL\s+([\d.]+)', s)
+        rest = re.sub(r'\b(ENCLOSURE|BELOW|ABOVE)\b|\bCUTCLASS\s+\S+', ' ', s).split()
+        if m:
+            e = ('endside', float(m.group(1)), float(m.group(2)))
+        elif hv:
+            e = ('hv', float(hv.group(1)), float(hv.group(2)))
+        elif len(rest) >= 2 and all(re.match(r'^[\d.]+$', x) for x in rest[:2]):
+            e = ('ov', float(rest[0]), float(rest[1]))
+        else:
+            continue
+        rank = (bool(re.search(r'\b(WIDTH|LENGTH|EOL|EXTRACUT|REDUNDANTCUT|PARALLEL|CONCAVECORNERS)\b', s)), sd is None)
+        if best is None or rank < best[0]:
+            best = (rank, e)
+    return best[1] if best else None
+
+
+def _def_cut_vias(def_file):
+    """[(via name, {layer: (x1, y1, x2, y2 um, number of rects)})] of the DEF's own vias (VIAS section)"""
+    try:
+        t = Path(def_file).read_text(errors='replace')
+    except (OSError, TypeError):
+        return []
+    m = re.search(r'^\s*UNITS\s+DISTANCE\s+MICRONS\s+(\d+)', t, re.M); u = float(m.group(1)) if m else 1000.
+    s = re.search(r'^[ \t]*VIAS[ \t]+\d+[ \t]*;[^\n]*\n(.*?)^[ \t]*END[ \t]+VIAS\b', t, re.M | re.S)
+    if not s:
+        return []
+    from .router import Design
+    out = []
+    for st in re.split(r'(?<=;)\s*\n', s.group(1)):
+        st = st.strip()
+        if not st.startswith('-'):
+            continue
+        sh = Design._def_via(None, st)
+        by = {}
+        for l, r in sh:
+            by.setdefault(l, []).append(r)
+        out.append((st.split()[1], {l: (min(r[0] for r in rs) / u, min(r[1] for r in rs) / u,
+                                                          max(r[2] for r in rs) / u, max(r[3] for r in rs) / u, len(rs))
+                                                      for l, rs in by.items()}))
+    return out
+
+
+def cut_layer_vias(tech_text, def_file=None):
+    """{cut layer: dict(below, above, info, how, rects [(layer, (x1, y1, x2, y2) um)])} for every cut layer between
+    two routing layers: the via the flow would make there. The cut size comes from the cut layer WIDTH, else its
+    LEF58_CUTCLASS (smallest class), else the DEF's own via on that cut layer, else the DEF via on the nearest cut
+    layer (not wider than the two metals), else the narrower metal WIDTH; the metal overhang from ENCLOSURE /
+    LEF58_ENCLOSURE, else the shape of that DEF via (overhang along the metal direction / across it), else 0.3 x cut
+    along the metal and none across. Each metal is at least its routing WIDTH wide, the longer side along the layer
+    direction. Cut layers next to a MIM capacitor layer get none."""
+    t = tech_text
+    blocks = [(m.group(1), m.group(2)) for m in re.finditer(r'^[ \t]*LAYER[ \t]+(\S+)[ \t]*\r?\n(.*?)^[ \t]*END[ \t]+\1\b', t, re.M | re.S)]
+    order = []; types = {}; body = {}
+    for n, b in blocks:
+        ty = re.search(r'^\s*TYPE\s+(\S+)', b, re.M)
+        if ty and n not in types:
+            order.append(n); types[n] = ty.group(1); body[n] = b
+    mim = set(_mim_layers(t))
+    mg = re.search(r'^\s*MANUFACTURINGGRID\s+([\d.]+)', t, re.M); mg = float(mg.group(1)) if mg else 0.0005
+    grid = lambda v: round(round(v / mg) * mg, 6)
+    width = lambda l: float((re.search(r'^\s*WIDTH\s+([\d.]+)\s*;', body.get(l, ''), re.M) or [0, 0])[1])
+    hor = lambda l: (re.search(r'^\s*DIRECTION\s+(\S+)', body.get(l, ''), re.M) or [0, 'HORIZONTAL'])[1].upper().startswith('H')
+    dv = _def_cut_vias(def_file) if def_file else []
+    pat = {}   # cut layer -> (via name, cut (w, h), along, across) from the DEF's own single-cut vias
+    for name, by in dv:
+        cuts = [l for l in by if types.get(l) == 'CUT']
+        mets = [l for l in by if types.get(l) == 'ROUTING']
+        if len(cuts) != 1 or len(mets) != 2 or by[cuts[0]][4] != 1:
+            continue
+        c = by[cuts[0]]; cw, ch = c[2] - c[0], c[3] - c[1]
+        al, ac = [], []
+        for l in mets:
+            r = by[l]; ex, ey = ((r[2] - r[0]) - cw) / 2., ((r[3] - r[1]) - ch) / 2.
+            al.append(ex if hor(l) else ey); ac.append(ey if hor(l) else ex)
+        p = (name, (cw, ch), max(0., max(al)), max(0., min(ac)))
+        if cuts[0] not in pat or cw * ch < pat[cuts[0]][1][0] * pat[cuts[0]][1][1]:
+            pat[cuts[0]] = p
+    out = {}
+    for i, c in enumerate(order):
+        if types[c] != 'CUT':
+            continue
+        # the routing layers next to it; a MASTERSLICE mark layer between them is skipped, but not another cut layer
+        # (a cut that only touches device layers, e.g. a poly contact, gets none)
+        lo = next((x for x in reversed(order[:i]) if types.get(x) in ('ROUTING', 'CUT')), None)
+        hi = next((x for x in order[i + 1:] if types.get(x) in ('ROUTING', 'CUT')), None)
+        if types.get(lo) != 'ROUTING' or types.get(hi) != 'ROUTING':
+            continue
+        b = body[c]
+        info = dict(width=(re.search(r'^\s*WIDTH\s+([\d.]+)\s*;', b, re.M) or [0, None])[1],
+                    spacing=(re.search(r'^\s*SPACING\s+([\d.]+)', b, re.M) or [0, None])[1],
+                    enclosure=bool(re.search(r'^\s*ENCLOSURE\b', b, re.M)), lef58_cutclass=bool(_lef58(b, 'LEF58_CUTCLASS')),
+                    lef58_enclosure=bool(_lef58(b, 'LEF58_ENCLOSURE')), lef58_spacing=bool(re.search(r'LEF58_SPACING', b)),
+                    properties=sorted(set(re.findall(r'PROPERTY\s+(\S+)', b))))
+        v = dict(below=lo, above=hi, info=info, how='', rects=[])
+        out[c] = v
+        if lo in mim or hi in mim or c in mim:
+            v['how'] = 'none: next to a MIM capacitor layer'; continue
+        # cut size
+        cls = None; how = []
+        near = sorted(pat, key=lambda k: (abs(order.index(k) - i), order.index(k) > i))
+        if info['width']:
+            cw = ch = float(info['width']); how.append(f'cut {cw:g} from the cut layer WIDTH')
+        else:
+            cc = re.findall(r'CUTCLASS\s+(\S+)\s+WIDTH\s+([\d.]+)(?:\s+LENGTH\s+([\d.]+))?', _lef58(b, 'LEF58_CUTCLASS'))
+            if cc:
+                cls, w_, l_ = min(cc, key=lambda x: float(x[1]) * float(x[2] or x[1]))
+                cw, ch = float(w_), float(l_ or w_); how.append(f'cut {cw:g} x {ch:g} from LEF58_CUTCLASS {cls}')
+            elif near:
+                p = pat[near[0]]; m_ = min(width(lo), width(hi)) or max(p[1])
+                cw, ch = min(p[1][0], m_), min(p[1][1], m_)
+                how.append(f'cut {cw:g} x {ch:g} from the DEF via {p[0]} on {near[0]}')
+            else:
+                cw = ch = min(width(lo), width(hi)); how.append(f'cut {cw:g} = the narrower metal width (nothing else given)')
+        if not cw:
+            v['how'] = 'none: no cut size found'; continue
+        rects = []
+        enc_how = None
+        for l, side in ((lo, 'BELOW'), (hi, 'ABOVE')):
+            e = _enclosure(b, cls, side)
+            h_ = hor(l)
+            if e is None:
+                if near:
+                    p = pat[near[0]]; e = ('endside', p[2], p[3]); enc_how = enc_how or f'overhang like the DEF via {p[0]} ({p[2]:g} along, {p[3]:g} across)'
+                else:
+                    e = ('endside', 0.3 * min(cw, ch), 0.); enc_how = enc_how or 'overhang 0.3 x cut along the metal (nothing given)'
+            else:
+                enc_how = enc_how or 'overhang from the LEF ENCLOSURE'
+            if e[0] == 'hv':
+                ex, ey = e[1], e[2]
+            else:
+                al, ac = (max(e[1], e[2]), min(e[1], e[2])) if e[0] == 'ov' else (e[1], e[2])
+                ex, ey = (al, ac) if h_ else (ac, al)
+            mw = width(l) / 2.
+            hx, hy = max(cw / 2. + ex, mw), max(ch / 2. + ey, mw)
+            rects.append((l, (grid(-hx), grid(-hy), grid(hx), grid(hy))))
+        v['rects'] = [rects[0], (c, (grid(-cw / 2.), grid(-ch / 2.), grid(cw / 2.), grid(ch / 2.))), rects[1]]
+        v['how'] = ', '.join(how + [enc_how])
+    return out

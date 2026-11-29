@@ -63,7 +63,7 @@ def tcl_list(nets):
     return ' '.join('{' + n + '}' for n in nets)
 
 
-def route_job(case, state_def, nets, mode, rundir, guide_rects=None):
+def route_job(case, state_def, nets, mode, rundir, guide_rects=None, env=None):
     rundir = Path(rundir); rundir.mkdir(parents=True, exist_ok=True)
     guide = rundir / ('targets.guide' if mode == 'guide' else 'grt.guide')
     if mode == 'guide':
@@ -75,7 +75,8 @@ def route_job(case, state_def, nets, mode, rundir, guide_rects=None):
                '--drc', str(rundir / 'drc.rpt'), '--guide-out', str(rundir / 'grt.guide')] + (['--guide', str(guide)] if mode == 'guide' else [])
         import time as _t
         t0 = _t.monotonic()
-        r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=3600)
+        r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=3600,
+                           env=dict(os.environ, **env) if env else None)
         if r.returncode != 0 or not (rundir / 'out.def').exists():
             txt = log.read_text(errors='replace') if log.exists() else ''
             # the router's own error line first (the DIAG evidence after it is shown by route_diagnosis)
@@ -447,15 +448,43 @@ def s3_score(case, out, st):
     rows = [dict(candidate_id=c['candidate_id'], net=c['net'], kind=c['kind'], heuristic=c['heuristic'], random=float(rnd.random()))
             for c in trees]
     if uses_llm():
-        from lib.scorer import Scorer
+        import hashlib
         adapter = Path(ARGS.adapter) if ARGS.adapter else C.REPO / 'models/llm_v2/adapter'
-        print(f'  loading the LLM ({len(trees)} prompts to score) ...', flush=True)
-        sc = Scorer(adapter); st.info['model'] = sc.identity
-        print(f'  model: {sc.identity["base_model"]} + {Path(sc.identity["adapter"]).parent.name}, {sc.identity["device"]} '
-              f'{sc.identity["dtype"]}, threads {sc.identity["threads"]}, loaded in {sc.identity["load_s"]} s', flush=True)
-        for r, s in zip(rows, sc.score([c['prompt'] for c in trees], groups=[c['net'] for c in trees])):
-            r['llm'] = s
-        st.info['llm_seconds'] = round(sc.seconds, 1)
+        # scores of prompts already scored by this adapter (out/<case>/llm_cache.json) are reused: a rerun that only
+        # changes routing does not wait for the LLM again
+        ad = hashlib.sha256(str(adapter.resolve()).encode())
+        for f in sorted(adapter.glob('*')) if adapter.is_dir() else ():
+            if f.is_file():
+                ad.update(f'{f.name}:{f.stat().st_size}:{int(f.stat().st_mtime)}'.encode())
+        ad = ad.hexdigest()[:16]
+        cf = out / 'llm_cache.json'
+        try:
+            cache = json.loads(cf.read_text()) if cf.exists() else {}
+        except ValueError:
+            cache = {}
+        cache = cache if cache.get('adapter') == ad else dict(adapter=ad, scores={})
+        key = lambda c: hashlib.sha256(c['prompt'].encode()).hexdigest()
+        todo = [c for c in trees if key(c) not in cache['scores']]
+        if todo:
+            from lib.scorer import Scorer
+            print(f'  loading the LLM ({len(todo)} prompts to score'
+                  + (f', {len(trees) - len(todo)} scored before' if len(todo) < len(trees) else '') + ') ...', flush=True)
+            sc = Scorer(adapter); st.info['model'] = sc.identity
+            print(f'  model: {sc.identity["base_model"]} + {Path(sc.identity["adapter"]).parent.name}, {sc.identity["device"]} '
+                  f'{sc.identity["dtype"]}, threads {sc.identity["threads"]}, loaded in {sc.identity["load_s"]} s', flush=True)
+            for c, s in zip(todo, sc.score([c['prompt'] for c in todo], groups=[c['net'] for c in todo])):
+                cache['scores'][key(c)] = s
+            st.info['llm_seconds'] = round(sc.seconds, 1)
+            try:
+                cf.write_text(json.dumps(cache))
+            except OSError:
+                pass
+        else:
+            print(f'  LLM scores of all {len(trees)} prompts reused (scored before by the same adapter)', flush=True)
+            st.info['llm_seconds'] = 0.
+        st.info['llm_reused'] = len(trees) - len(todo)
+        for r, c in zip(rows, trees):
+            r['llm'] = cache['scores'][key(c)]
         # hybrid: per net, z-scored LLM score + z-scored heuristic (the LLM re-ranks among geometrically similar trees)
         by = {}
         for r in rows:
@@ -508,27 +537,46 @@ def s4_route(case, out, st):
         pick = list(seen.values())
         st.info['rankers'] = keys
     base_def = out / 's1_import/base.def'
-    jobs = [(i, c, st.dir / 'runs' / f'{i:03d}_{safe(c["candidate_id"])}') for i, c in enumerate(pick)]
+    # built-in router: every tree is routed twice, with the net's long pin-layer wires kept and rerouted (--pin-layer);
+    # s5 keeps the better of the two for each tree
+    modes = pin_modes(case)
+    jobs = [(i, c, st.dir / 'runs' / (f'{i:03d}_{safe(c["candidate_id"])}' + ('' if pm == 'keep' else '__pin_' + pm)), pm)
+            for i, c in enumerate(pick) for pm in modes]
+    # a route left by an interrupted run is reused only when it was made the same way (router code, its settings,
+    # the layout, the LEFs, the tree); anything else is routed and measured again
+    same = dict(code=code_hashes()['s1_import'], env={k: os.environ.get(k, '') for k in ROUTER_ENV}, def_sha256=C.sha256(base_def),
+                lefs=[C.sha256(l) for l in case['lefs']], router=case.get('router'), layers=case['layers'])
 
     def one(job):
-        i, c, rd = job
-        if (rd / 'out.def').exists() and (rd / 'route.log').exists() and 'FLOW_DONE' in (rd / 'route.log').read_text(errors='replace'):
+        i, c, rd, pm = job
+        key = dict(same, net=c['net'], guides=c['guides'], pin_layer=pm)
+        jf = rd / 'job.json'
+        try:
+            old = json.loads(jf.read_text()) if jf.exists() else None
+        except ValueError:
+            old = None
+        if (old == json.loads(json.dumps(key)) and (rd / 'out.def').exists() and (rd / 'route.log').exists()
+                and 'FLOW_DONE' in (rd / 'route.log').read_text(errors='replace')):
             return rd
-        route_job(case, base_def, [c['net']], 'guide', rd, {c['net']: c['guides']}); return rd
+        for f in ('out.def', 'route.log', 'drc.rpt', 'out.spef', 'geo.json', 'metrics.json', 'extract.log', 'export.log', 'job.json'):
+            if (rd / f).exists():
+                (rd / f).unlink()
+        route_job(case, base_def, [c['net']], 'guide', rd, {c['net']: c['guides']}, env=dict(ROUTER_PIN_LAYER=pm))
+        jf.write_text(json.dumps(key)); return rd
     failures = []
     with ThreadPoolExecutor(ARGS.jobs) as ex:
         futs = [(j, ex.submit(one, j)) for j in jobs]
-        for (i, c, rd), fu in futs:
+        for (i, c, rd, pm), fu in futs:
             try:
                 fu.result()
             except C.StageError as e:
-                failures.append(dict(candidate_id=c['candidate_id'], error=str(e).splitlines()[0], log=str(rd / 'route.log')))
-    routed = [dict(candidate_id=c['candidate_id'], net=c['net'], kind=c['kind'], dir=str(rd)) for i, c, rd in jobs
+                failures.append(dict(candidate_id=c['candidate_id'], pin_layer=pm, error=str(e).splitlines()[0], log=str(rd / 'route.log')))
+    routed = [dict(candidate_id=c['candidate_id'], net=c['net'], kind=c['kind'], dir=str(rd), pin_layer=pm) for i, c, rd, pm in jobs
               if (rd / 'out.def').exists()]
-    routed += [dict(candidate_id=c['candidate_id'], net=c['net'], kind='default', dir=c['route_dir'])
+    routed += [dict(candidate_id=c['candidate_id'], net=c['net'], kind='default', dir=c['route_dir'], pin_layer='keep')
                for c in P['candidates'] if c['kind'] == 'default']
     (st.dir / 'routed.json').write_text(json.dumps(dict(routed=routed, failures=failures), indent=1))
-    st.info.update(routed=len(routed), failures=len(failures))
+    st.info.update(routed=len(routed), failures=len(failures), pin_layer_modes='/'.join(modes))
     if failures:
         logs = [f['log'] for f in failures]
         diag = route_diagnosis(logs, st.dir / 'diagnosis.txt') or route_errors(logs)
@@ -678,7 +726,13 @@ def check_obs(case, out, which):
     return 0
 
 
+def pin_modes(case):
+    """how s4 routes each tree: with the pin-layer wiring kept, and also rerouted (--pin-layer, built-in router)"""
+    return ['keep'] if ARGS.pin_layer == 'keep' or case.get('router') != 'builtin' else ['keep', ARGS.pin_layer]
+
+
 RELAX_LEVELS = ['none', 'abstract', 'spacing', 'all']
+ROUTER_ENV = ('ROUTER_DROP_OBS', 'ROUTER_PIN_LAYER', 'ROUTER_MODE', 'ROUTER_PIN_SNAP', 'ROUTER_MAX_EXPAND', 'ROUTER_MAX_LAYERS')
 
 
 def viol_kind(v):
@@ -734,6 +788,19 @@ def s5_extract(case, out, st):
         return m
     with ThreadPoolExecutor(ARGS.jobs) as ex:
         rows = list(ex.map(one, R))
+    # a tree routed both with its pin-layer wiring kept and rerouted: the better route counts (valid first, then U)
+    by = {}
+    for m in rows:
+        by.setdefault(m['candidate_id'], []).append(m)
+    good = lambda m: (bool(m.get('valid')), sum(1 for v in (m.get('valid_by_level') or {}).values() if v), m.get('U', -1e9))
+    rows = []
+    for cid, ms in by.items():
+        b = dict(max(ms, key=good))
+        if len(ms) > 1:
+            b['variants'] = [dict(pin_layer=m.get('pin_layer'), valid=m.get('valid'), U=m.get('U'), new_violations=m.get('new_violations'),
+                                  net_cc_after_fF=m.get('net_cc_after_fF'), dir=m['dir']) for m in ms]
+        rows.append(b)
+    st.info['pin_layer_rerouted_chosen'] = sum(1 for m in rows if m.get('pin_layer') not in (None, 'keep'))
     (st.dir / 'measurements.json').write_text(json.dumps(dict(baseline=base, rows=rows), indent=1))
     st.info.update(measured=len(rows), valid=sum(bool(r.get('valid')) for r in rows), drc_relax=ARGS.drc_relax)
     st.info['valid_by_level'] = {lv: sum(1 for r in rows if (r.get('valid_by_level') or {}).get(lv)) for lv in RELAX_LEVELS}
@@ -771,9 +838,11 @@ def s6_apply(case, out, st):
     for n in order:
         for t, r in enumerate(opts[n]):
             sd = d / 'steps' / (f'{i:02d}_{safe(n)}' + ('' if t == 0 else f'_try{t + 1}')); i += 1
-            rec = dict(step=i - 1, net=n, try_=t + 1, candidate_id=r['candidate_id'], single_U=r['U'], dir=str(sd))
+            rec = dict(step=i - 1, net=n, try_=t + 1, candidate_id=r['candidate_id'], single_U=r['U'], dir=str(sd),
+                       pin_layer=r.get('pin_layer') or 'keep')
             try:
-                route_job(case, cur_def, [n], 'guide', sd, {n: cand[r['candidate_id']]['guides']})
+                route_job(case, cur_def, [n], 'guide', sd, {n: cand[r['candidate_id']]['guides']},
+                          env=dict(ROUTER_PIN_LAYER=r.get('pin_layer') or 'keep'))
                 extract_job(case, sd / 'out.def', sd / 'out.spef', sd / 'extract.log')
                 export_job(case, sd / 'out.def', sd / 'geo.json', sd / 'export.log')
             except C.StageError as e:
@@ -793,7 +862,16 @@ def s6_apply(case, out, st):
             if not why:
                 cur_def, cur_spef, cur_m, cur_sp, cur_nets, cur_geo = sd / 'out.def', sd / 'out.spef', m, sp, new_nets, geo
                 break
-    (d / 'final.def').write_bytes(Path(cur_def).read_bytes()); (d / 'final.spef').write_bytes(Path(cur_spef).read_bytes())
+    ftxt = Path(cur_def).read_text(errors='replace'); flow_vias = []
+    if case.get('router') == 'builtin':   # vias the flow made: defined in the DEF too, so it reads with the original LEFs
+        try:
+            sys.path.insert(0, str(C.FLOW / 'lib'))
+            import router as RT
+            ftxt, flow_vias = RT.add_flow_vias(ftxt, RT.Tech(case['lefs']))
+        except Exception as e:   # noqa: BLE001
+            print(f'  note: could not add the flow-made vias to the VIAS of final.def ({str(e)[:200]})')
+    (d / 'final.def').write_text(ftxt); (d / 'final.spef').write_bytes(Path(cur_spef).read_bytes())
+    st.info['flow_vias'] = flow_vias
     acc = [s for s in steps if s['accepted']]
     nwl = lambda g, n: g['nets'].get(n, {}).get('wl_dbu', 0) / g['dbu']
     nets = [dict(net=s['net'], candidate_id=s['candidate_id'], cc_before_fF=base_sp['per_net_cc'].get(s['net'], 0.),
@@ -1109,6 +1187,14 @@ def main():
                          'an OBS blocks its pins, ignore exactly those OBS for that net and report it (relaxation.txt); '
                          'off: never; or specs for every net: a layer (M1), own (OBS of the net\'s own cells), MACRO[:LAYER], '
                          'inst=NAME[:LAYER], all, blockage[:LAYER] (DEF BLOCKAGES)')
+    ap.add_argument('--pin-layer', default='between-cells', choices=['between-cells', 'all', 'keep'],
+                    help='built-in router, when a net is rerouted with its pin access kept: what happens to its long wires on '
+                         'the layer below the signal layers (e.g. M1). between-cells (default): those that do not lie inside '
+                         'one cell are removed and reconnected on the signal layers (wiring inside a cell stays); all: every '
+                         'long wire there is removed; keep: all of it stays. If no route is found that way, it is kept.')
+    ap.add_argument('--probe', action=argparse.BooleanOptionalAction, default=True,
+                    help='at the end, print the routing-room probe (flow/probe.py: cut layers and vias, room per layer, '
+                         'where the coupling is, why candidates are not valid); --no-probe to skip')
     ap.add_argument('--check-obs', nargs='?', const='auto', metavar='LAYER[,LAYER]',
                     help='after a failed s4_route: re-route (up to 2 of) the failed nets with the same guide once as is, once with '
                          'the LEF cell OBS on LAYER (default: the lowest routing layer) removed, once with every OBS removed and '
@@ -1137,6 +1223,7 @@ def main():
     ap.add_argument('--cases', default=None, help='alternative cases.json')
     ARGS = ap.parse_args()
     os.environ['ROUTER_DROP_OBS'] = ARGS.drop_obs   # read by flow/lib/router.py (its own process)
+    os.environ['ROUTER_PIN_LAYER'] = 'keep'   # s1 / s2 as before; s4 / s6 pass --pin-layer to each route
     try:
         first = ARGS.inputs[0]
         if ARGS.def_file or first.lower().endswith(('.def', '.def.gz')):
@@ -1171,14 +1258,22 @@ def main():
     except (OSError, TypeError, ValueError):
         pass
     # an output folder belongs to one set of inputs: finished stages are reused only for the same inputs
-    fp = dict(def_sha256=C.sha256(case['def']), lef_sha256=[C.sha256(l) for l in case['lefs']], layers=case['layers'],
+    fp = dict(def_sha256=C.sha256(case['def']), lef_sha256=[C.sha256(l) for l in case.get('lef_inputs') or case['lefs']],
+              layers=case['layers'],
               rules_sha256='proxy' if case['rules'] == 'proxy' else C.sha256(case['rules']), nets=case.get('net_regex'), pool_nets=case.get('pool_nets'),
               normalize=case.get('normalize'), tolerate_baseline_drc=bool(case.get('tolerate_baseline_drc')))
     if ARGS.drop_obs != 'auto':
         fp['drop_obs'] = ARGS.drop_obs
     fpf = out / 'inputs.json'
-    if fpf.exists() and json.loads(fpf.read_text()) != fp:
-        old = json.loads(fpf.read_text())
+    old = json.loads(fpf.read_text()) if fpf.exists() else None
+    if old is not None and old != fp and all(old.get(k) == fp[k] for k in fp if k != 'lef_sha256') and set(old) == set(fp):
+        # only the LEF fingerprint differs: earlier versions took it from the flow's own LEF copies, which change with
+        # the flow code (e.g. the vias it makes); the stages are made again from s1_import
+        print('LEF fingerprint recorded differently by an earlier version of the flow: re-running from s1_import')
+        if not ARGS.start and not ARGS.only:
+            ARGS.start = 's1_import'
+        old = fp
+    if old is not None and old != fp:
         diff = ', '.join(k for k in fp if old.get(k) != fp[k]) or 'inputs'
         print(f'ERROR: the output folder {out} holds an earlier run with different {diff}.\n'
               f'  Start again in that folder (deletes the earlier results):  rm -rf {out}\n'
@@ -1188,7 +1283,7 @@ def main():
         sys.exit(check_obs(case, out, ARGS.check_obs))
     # ranking settings: finished s3+ stages are reused only for the same policy / adapter / compare / route
     sel = dict(policy=ARGS.policy, adapter=ARGS.adapter, compare=ARGS.compare, route=ARGS.route, trees=ARGS.trees,
-               drc_relax=ARGS.drc_relax, apply_tries=ARGS.apply_tries)
+               drc_relax=ARGS.drc_relax, apply_tries=ARGS.apply_tries, pin_layer=ARGS.pin_layer)
     disk_note(out)
     self_f = out / 'selection.json'; old_sel = json.loads(self_f.read_text()) if self_f.exists() else None
     if not ARGS.start and not ARGS.only and C.stage_ok(out, 's2_candidates') and old_sel is not None and old_sel.get('trees') != ARGS.trees:
@@ -1280,6 +1375,13 @@ def main():
     if why:
         print(why)
     print(f'\nfull report: {out / "report.md"}')
+    if ARGS.probe and not ARGS.only and case.get('router') == 'builtin' and C.stage_ok(out, 's5_extract'):
+        print('\n')
+        try:   # the routing-room probe (flow/probe.py), on the results of this run
+            import probe as PR
+            PR.report(ARGS.case, out, case)
+        except Exception as e:   # noqa: BLE001  (extra information; the run itself is done)
+            print(f'note: the probe could not run ({str(e)[:300]}); try  python3 flow/probe.py {" ".join(ARGS.inputs)}')
 
 
 def explain(out, case):

@@ -898,6 +898,34 @@ def def_wiring(pieces):
     return ''.join(out)
 
 
+def add_flow_vias(text, tech):
+    """the DEF text with a VIAS entry for every via the flow made (<name>_SYN / _FLOW, only in the flow's copy of the
+    technology LEF) that its wiring uses and its VIAS section lacks, so the DEF reads with the original LEFs
+    -> (text, names added)"""
+    m = re.search(r'^\s*UNITS\s+DISTANCE\s+MICRONS\s+(\d+)', text, re.M); u = int(m.group(1)) if m else 1000
+    vs = re.search(r'^[ \t]*VIAS[ \t]+\d+[ \t]*;(.*?)^[ \t]*END[ \t]+VIAS\b', text, re.M | re.S)
+    have = set(re.findall(r'^\s*-\s+(\S+)', vs.group(1), re.M)) if vs else set()
+    nets = ''.join(x.group(0) for x in re.finditer(r'^[ \t]*(SPECIAL)?NETS[ \t]+\d+[ \t]*;.*?^[ \t]*END[ \t]+(SPECIAL)?NETS\b',
+                                                   text, re.M | re.S))
+    used = sorted({n for n in re.findall(r'(?<![\w.])(\S+_(?:SYN|FLOW))(?![\w.])', nets) if n in tech.vias and n not in have})
+    if not used:
+        return text, []
+    st = []
+    for n in used:
+        rs = ' '.join('+ RECT %s ( %d %d ) ( %d %d )' % (l, round(r[0] * u), round(r[1] * u), round(r[2] * u), round(r[3] * u))
+                      for l, r in tech.vias[n])
+        st.append('    - %s %s ;\n' % (n, rs))
+    sec = re.search(r'^([ \t]*VIAS[ \t]+)(\d+)([ \t]*;[^\n]*\n)', text, re.M)
+    if sec:
+        text = (text[:sec.start()] + sec.group(1) + str(int(sec.group(2)) + len(used)) + sec.group(3) + ''.join(st)
+                + text[sec.end():])
+    else:
+        k = re.search(r'^[ \t]*(COMPONENTS|PINS|NETS)[ \t]+\d+', text, re.M)
+        k = k.start() if k else 0
+        text = text[:k] + 'VIAS %d ;\n' % len(used) + ''.join(st) + 'END VIAS\n\n' + text[k:]
+    return text, used
+
+
 def self_check(shapes, obstacles, tech, dbu, net):
     """spacing / short check of the new shapes against everything else -> DRT-style report lines. obstacles:
     [(layer, rect)] or labeled [(layer, rect, owner, kind, ...)]; the kind (net, special, pin, obs, iopin, blockage)
@@ -1176,14 +1204,46 @@ def _touch(a, b):
     return a[0] == b[0] and a[1][0] <= b[1][2] and b[1][0] <= a[1][2] and a[1][1] <= b[1][3] and b[1][1] <= a[1][3]
 
 
-def split_terminals(D, R, name, min_pitches=3):
+def cell_boxes(D):
+    """[(x1, y1, x2, y2) dbu] outline of every placed cell (cached on the design)"""
+    if getattr(D, '_cell_boxes', None) is None:
+        out = []
+        for inst, (mac, loc) in D.comps.items():
+            M = D.tech.macros.get(mac)
+            if M and loc and M['size'][0] and M['size'][1]:
+                ox, oy = M['origin']
+                out.append(D._place(M, [(None, (-ox, -oy, M['size'][0] - ox, M['size'][1] - oy))], loc)[0][1])
+        D._cell_boxes = out
+    return D._cell_boxes
+
+
+PIN_LAYER_MODES = ('between-cells', 'all', 'keep')
+
+
+def split_terminals(D, R, name, min_pitches=3, pin_layer='keep'):
     """Partial rip-up: keep the net's original pin-access wiring, remove its long segments on the signal layers.
     Returns (terminals [((inst, pin), shapes)], kept pieces as DEF tuples, summary). The kept wiring is legal in the
-    original layout, so the router only reconnects the parts that hold the pins (a dense pin area is never entered)."""
+    original layout, so the router only reconnects the parts that hold the pins (a dense pin area is never entered).
+    pin_layer: what happens to the net's wiring on the layer below the signal layers (the pin layer, e.g. M1):
+    keep (all of it stays), between-cells (its long segments that do not lie inside one cell are removed too, so the
+    router reconnects those parts on the signal layers; wiring inside a cell, which joins the device's own fingers,
+    stays), all (every long segment there is removed)."""
     T = D.tech; pcs = D.net_pieces(name); sig = set(R.L)
     pins = [((inst, pin), D.pin_shapes(inst, pin)) for inst, pin in D.nets[name]['conns']]
     pins = [p for p in pins if p[1]]
-    long_ = lambda p: p['kind'] == 'seg' and p['layer'] in sig and p['length'] >= min_pitches * T.routing[p['layer']]['pitch'] * D.dbu
+    boxes = cell_boxes(D) if pin_layer == 'between-cells' else []
+    inside = lambda p: any(b[0] <= min(x for x, _ in p['pts']) and max(x for x, _ in p['pts']) <= b[2]
+                           and b[1] <= min(y for _, y in p['pts']) and max(y for _, y in p['pts']) <= b[3] for b in boxes)
+    low = R.below if pin_layer in ('between-cells', 'all') else None
+    tol = int(round(float(__import__('os').environ.get('ROUTER_PIN_SNAP', '0.35')) * D.dbu))
+    # a pin-layer segment that ends next to a pin of the net without touching it is what really joins that pin (the
+    # cell abstract does not match the layout): it stays
+    pinsh = [sh for _, s_ in pins for sh in s_]
+    joins = lambda p: any(a[0] == b[0] and not _touch(a, b) and a[1][0] - tol <= b[1][2] and b[1][0] - tol <= a[1][2]
+                          and a[1][1] - tol <= b[1][3] and b[1][1] - tol <= a[1][3] for a in p['shapes'] for b in pinsh)
+    long_ = lambda p: p['kind'] == 'seg' and p['length'] >= min_pitches * T.routing[p['layer']]['pitch'] * D.dbu and (
+        p['layer'] in sig or (low is not None and p['layer'] == low and (pin_layer == 'all' or not inside(p)) and not joins(p)))
+    nlow = sum(1 for p in pcs if low is not None and p['kind'] == 'seg' and p['layer'] == low and long_(p))
     keep = [p for p in pcs if p['kind'] != 'via' and not long_(p)]
     base = [sh for p in keep for sh in p['shapes']] + [sh for _, s in pins for sh in s]
     keep += [p for p in pcs if p['kind'] == 'via' and any(_touch(a, b) for a in p['shapes'] for b in base)]
@@ -1192,7 +1252,6 @@ def split_terminals(D, R, name, min_pitches=3):
     # a pin whose LEF shape the net's own wiring stops just short of (cell abstracts that do not match the layout,
     # e.g. one transistor macro for every finger count) is connected by that wiring: the piece within this gap on the
     # same layer joins the pin, so the pin needs no new access (ROUTER_PIN_SNAP um, 0 = touching only)
-    tol = int(round(float(__import__('os').environ.get('ROUTER_PIN_SNAP', '0.35')) * D.dbu))
     near = lambda a, b: (a[0] == b[0] and a[1][0] - tol <= b[1][2] and b[1][0] - tol <= a[1][2]
                          and a[1][1] - tol <= b[1][3] and b[1][1] - tol <= a[1][3])
     snapped = set()
@@ -1224,6 +1283,8 @@ def split_terminals(D, R, name, min_pitches=3):
     out = [(p['layer'], p['pts'], p.get('via') or (('RECT', p['rel']) if p['kind'] == 'rect' else None)) for p in kept]
     sn = len(snapped)
     return terms, out, (f'kept {len(kept)} of {len(pcs)} wiring pieces (those < {min_pitches} pitches), {len(terms)} parts to connect'
+                        + (f'; {nlow} long segment(s) on the pin layer {low} removed ({pin_layer}) and reconnected on the signal layers'
+                           if nlow else '')
                         + (f'; {sn} pin(s) taken as connected by their own wiring that stops within {tol / D.dbu:g} um of '
                            'the LEF pin (abstract does not match the layout)' if sn else ''))
 
@@ -1239,13 +1300,17 @@ def route_one(D, R, name, g, mode, logl):
         if mode == 'full':
             raise
         errs = []; last = None; cands = [getattr(e1, 'pin', None), getattr(e1, 'also', None)]
-        for mp in (3, 8, 20):   # keep the short pieces first; if that fails, keep longer ones (less is rerouted)
+        pl = __import__('os').environ.get('ROUTER_PIN_LAYER', 'between-cells').strip() or 'between-cells'
+        pl = pl if pl in PIN_LAYER_MODES else 'between-cells'
+        # the pin-layer wiring rerouted first (when asked); if no route is found that way, kept as it is
+        tries = [(p, mp) for p in dict.fromkeys([pl, 'keep']) for mp in (3, 8, 20)] if R.below else [('keep', mp) for mp in (3, 8, 20)]
+        for pm, mp in tries:   # keep the short pieces first; if that fails, keep longer ones (less is rerouted)
             try:
-                terms, kept, how = split_terminals(D, R, name, mp)
+                terms, kept, how = split_terminals(D, R, name, mp, pm)
                 pieces, shapes = R.route_net(name, g, terms=terms)
                 break
             except RuntimeError as e2:
-                errs.append(f'keeping pieces < {mp} pitches: {e2}'); last = e2 if getattr(e2, 'pin', None) else last
+                errs.append(f'keeping pieces < {mp} pitches (pin layer: {pm}): {e2}'); last = e2 if getattr(e2, 'pin', None) else last
                 cands += [getattr(e2, 'pin', None), getattr(e2, 'also', None)]
         else:
             src = e1 if getattr(e1, 'pin', None) else last

@@ -218,9 +218,11 @@ def own_case(name, def_file, lefs, layers, rules, pool_nets, normalize='auto', s
     if not lefs:
         raise StageError('give the LEF files after the DEF: python flow/run.py A.def B.lef (files or folders)')
     lef_paths = lef_files(lefs)
+    lef_inputs = [str(Path(l).resolve()) for l in lef_paths]   # the user's files (the flow may use copies)
     from . import preflight   # OpenROAD reads the LEFs once; vias / via rules it rejects are left out of copies
     lef_paths, pnotes = preflight.fix_lefs(lef_paths)
-    lef_paths, vnotes = preflight.add_default_vias(lef_paths)   # cut layers with only via rules (DRT-0233)
+    # cut layers with only via rules or none at all (DRT-0233; the router needs a via to change layer)
+    lef_paths, vnotes = preflight.add_default_vias(lef_paths, str(Path(def_file).expanduser()))
     pnotes += vnotes
     for n in pnotes:
         print(f'  note: {n}')
@@ -295,6 +297,7 @@ def own_case(name, def_file, lefs, layers, rules, pool_nets, normalize='auto', s
     for p in [c['def'], *([] if c['rules'] == 'proxy' else [c['rules']]), *c['lefs']]:
         if not Path(p).exists():
             raise StageError(f'missing input file {p}')
+    c['lef_inputs'] = lef_inputs; c['def_input'] = str(Path(def_file).expanduser().resolve())
     return c
 
 

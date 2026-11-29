@@ -576,7 +576,7 @@ def main():
             pass
         for k, lv in enumerate(order):
             print('\n%s (%d/%d)' % (lv_name(lv), k + 1, len(order)))
-            argv = a.inputs + rest + ['--drc-relax', lv] + (['--out', str(out)] if a.out else [])
+            argv = a.inputs + rest + ['--drc-relax', lv, '--no-probe'] + (['--out', str(out)] if a.out else [])
             if run_flow(argv, out / 'demo' / ('run_%s.log' % lv)):
                 sys.exit(1)
             snapshot(out, lv)
