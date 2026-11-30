@@ -37,6 +37,7 @@ class NoPath(RuntimeError):
     """a net that cannot be connected; pin = (inst, pin) where it failed (None: the net as a whole)"""
     def __init__(self, msg, pin=None, also=None):
         RuntimeError.__init__(self, msg); self.pin = pin; self.also = also   # also: the other end (the pin the path started from)
+        self.dirty = []   # parts without a clean access point (route_net strict=)
 
 
 def orient_pt(x, y, w, h, o):
@@ -90,6 +91,12 @@ class Tech(object):
             self._read(t)
         self.mgrid = self.mgrid or 0.001
         self.rorder = [n for n in self.order if n in self.routing]
+        # ROUTER_SPACING (layer=um,...): the spacing the original layout itself uses on a layer where its neighbouring
+        # tracks lie closer than the LEF number (colours of a multi-patterned layer), set by the flow (layout_spacing)
+        for x in __import__('os').environ.get('ROUTER_SPACING', '').split(','):
+            l, _, v = x.partition('=')
+            if l.strip() in self.routing and _num(v):
+                self.routing[l.strip()].update(lef_spacing=self.routing[l.strip()]['spacing'], spacing=_num(v))
 
     def _read(self, t):
         for m in re.finditer(r'^[ \t]*LAYER[ \t]+(\S+)[ \t]*\r?\n(.*?)^[ \t]*END[ \t]+\1\b', t, re.M | re.S):
@@ -418,6 +425,8 @@ class Design(object):
     def obstacle_items(self, skip_net):
         """every shape the reroute of skip_net must keep spacing to: [(layer, rect, owner label, kind, inst, macro)];
         kind: special | net | obs (LEF cell OBS) | pin (another net's cell pin) | iopin | blockage (DEF BLOCKAGES)"""
+        if getattr(self, '_obs_of', None) and self._obs_of[0] == skip_net:   # the same net again (another attempt): the same list
+            return self._obs_of[1]
         out = [(l, r, 'special net (power/ground)', 'special', '', '') for l, r in self.special]
         own = set(self.nets.get(skip_net, {}).get('conns', []))
         for n, v in self.nets.items():
@@ -435,6 +444,7 @@ class Design(object):
             if ('PIN', pin) not in own:
                 out += [(l, r, f'I/O pin {pin}', 'iopin', '', '') for l, r in shapes]
         out += [(l, r, f'DEF {k}' + (f' of {c}' if c else ''), 'blockage', k, '') for l, r, c, k in self.blockages]
+        self._obs_of = (skip_net, out)
         return out
 
     def drop_match(self, it, skip_net, specs=None):
@@ -573,15 +583,17 @@ class Router(object):
         k = bisect.bisect_left(A, v)
         return min((c for c in (k - 1, k) if 0 <= c < len(A)), key=lambda c: abs(A[c] - v))
 
-    def _mark(self, arr, rect, grow):
+    def _mark(self, arr, rect, grow, growy=None):
         x1, y1, x2, y2 = rect
-        a, b = self._rng(0, x1 - grow, x2 + grow); c, d = self._rng(1, y1 - grow, y2 + grow)
+        gy = grow if growy is None else growy
+        a, b = self._rng(0, x1 - grow, x2 + grow); c, d = self._rng(1, y1 - gy, y2 + gy)
         a, c = max(a, 0), max(c, 0); b, d = min(b, arr.shape[0] - 1), min(d, arr.shape[1] - 1)
         if a <= b and c <= d:
             arr[a:b + 1, c:d + 1] = True
 
-    def route_net(self, net, guide=None, margin=12, terms=None):
-        """terms: [((inst, pin), shapes)] to connect instead of the net's pins (e.g. pins with their kept access wiring)"""
+    def route_net(self, net, guide=None, margin=12, terms=None, strict=()):
+        """terms: [((inst, pin), shapes)] to connect instead of the net's pins (e.g. pins with their kept access wiring);
+        strict: labels of terms that must have a clean access point (else NoPath with .dirty = all of those that do not)"""
         D, T, u = self.D, self.T, self.D.dbu
         info = D.nets[net]
         self.capped = False
@@ -602,17 +614,15 @@ class Router(object):
         L = len(self.L)
         blocked = np.zeros((L, nx, ny), bool); viablk = np.zeros((L, nx, ny), bool)
         obs = D.obstacles(net)
-        vpad = {}
         for k, l in enumerate(self.L):
             R = T.routing[l]; hw = int(round(R['width'] * u / 2)); sp = int(round(R['spacing'] * u))
-            pad = hw
+            padx = pady = hw   # the largest via pad on this layer: half size in x and in y
             for lo, hi in zip(self.L[:-1], self.L[1:]):
                 if l in (lo, hi):
                     vn = T.via_for(lo, hi)
                     for ll, r in T.vias.get(vn, []):
                         if ll == l:
-                            pad = max(pad, int(round(max(r[2] - r[0], r[3] - r[1]) * u / 2)))
-            vpad[l] = pad
+                            padx = max(padx, int(round(max(-r[0], r[2]) * u))); pady = max(pady, int(round(max(-r[1], r[3]) * u)))
             if self.hor[k]:   # lattice points that are not on this layer's own tracks
                 blocked[k][:, [j for j in range(ny) if self.Y[j] not in self.on[k]]] = True
             else:
@@ -620,7 +630,7 @@ class Router(object):
             for ol, r in obs:
                 if ol == l:
                     self._mark(blocked[k], r, sp + hw - 1)
-                    self._mark(viablk[k], r, sp + pad - 1)
+                    self._mark(viablk[k], r, sp + padx - 1, sp + pady - 1)
         # optional coupling cost (ROUTER_CC_WEIGHT > 0, default 0 = off): a step along a track that lies within 2
         # pitches of another signal net's wire on the same layer costs that much more per pitch (the rule of the
         # coupling proxy), so the route prefers free tracks and empty layers
@@ -636,14 +646,22 @@ class Router(object):
                 self._mark(self.ccnear[k], (r[0], r[1] - g, r[2], r[3] + g) if self.hor[k] else (r[0] - g, r[1], r[2] + g, r[3]), 0)
         # pin layer below the signal range: where the stack via's pad there keeps spacing to other shapes
         belowblk = np.zeros((nx, ny), bool)
+        own = own_metal(D, net)   # metal the net already has: a pad on it adds nothing (same rule as the self-check)
         if self.below:
-            vn = T.via_for(self.below, self.L[0]); Rb = T.routing[self.below]
-            padb = max([int(round(max(r[2] - r[0], r[3] - r[1]) * u / 2)) for ll, r in T.vias.get(vn, []) if ll == self.below]
-                       or [int(round(Rb['width'] * u / 2))])
+            vn = T.via_for(self.below, self.L[0]); Rb = T.routing[self.below]; hwb = int(round(Rb['width'] * u / 2))
+            pr = [r for ll, r in T.vias.get(vn, []) if ll == self.below]
+            pbx = max([int(round(max(-r[0], r[2]) * u)) for r in pr] or [hwb])
+            pby = max([int(round(max(-r[1], r[3]) * u)) for r in pr] or [hwb])
             spb = int(round(Rb['spacing'] * u))
             for ol, r in obs:
                 if ol == self.below:
-                    self._mark(belowblk, r, spb + padb - 1)
+                    self._mark(belowblk, r, spb + pbx - 1, spb + pby - 1)
+            for r in own.get(self.below, ()):   # nodes where the pad lies inside metal the net already has there
+                if r[2] - r[0] >= 2 * pbx and r[3] - r[1] >= 2 * pby:
+                    a, b = self._rng(0, r[0] + pbx, r[2] - pbx); c, d = self._rng(1, r[1] + pby, r[3] - pby)
+                    a, c = max(a, 0), max(c, 0); b, d = min(b, nx - 1), min(d, ny - 1)
+                    if a <= b and c <= d:
+                        belowblk[a:b + 1, c:d + 1] = False
         # exact spacing checks for off-grid pin access
         obs_by = {}
         for ol, r in obs:
@@ -654,8 +672,12 @@ class Router(object):
             if not R:
                 return True
             sp = int(round(R['spacing'] * u))
-            return not any(rect[0] < o[2] + sp and o[0] < rect[2] + sp and rect[1] < o[3] + sp and o[1] < rect[3] + sp
-                           for o in obs_by.get(layer, ()))
+            hit = [o for o in obs_by.get(layer, ()) if rect[0] < o[2] + sp and o[0] < rect[2] + sp
+                   and rect[1] < o[3] + sp and o[1] < rect[3] + sp]
+            if not hit:
+                return True
+            return not any(q[0] < o[2] + sp and o[0] < q[2] + sp and q[1] < o[3] + sp and o[1] < q[3] + sp
+                           for q in rect_minus(tuple(rect), own.get(layer, ())) for o in hit)
         mg = max(1, int(round(T.mgrid * u)))
         snap = lambda v: int(round(v / mg)) * mg
         vstack = T.via_for(self.below, self.L[0]) if self.below else None
@@ -694,7 +716,7 @@ class Router(object):
                         return out
             return out
         # pin access: nodes on the bottom signal layer over the pin (via stack down to it) or on the pin's layer
-        targets = []
+        targets, dirty = [], []
         for (inst, pin), sh in pins:
             acc = set()
             for l, r in sh:
@@ -727,21 +749,37 @@ class Router(object):
                 if og:   # off-grid access on the pin with exact spacing: preferred over grid nodes
                     acc = set(og)
             if not acc:
+                if (inst, pin) in strict:
+                    dirty.append((inst, pin)); continue
                 raise NoPath(f'{net}: no access point for {inst}/{pin}', (inst, pin))
             # the net's own shapes are no obstacles, so a blocked access node is blocked by another net: use free ones
             # (on the pin layer below, also where the stack via's pad keeps spacing); only if there is none, keep the
             # best ones and let the self-check report it
-            for test in (lambda a: not blocked[a[0], a[1], a[2]] and (a[3] is None or isinstance(a[3], tuple)
-                                                                         or (not belowblk[a[1], a[2]] and not viablk[a[0], a[1], a[2]])),
-                         lambda a: not blocked[a[0], a[1], a[2]],
-                         lambda a: True):
+            fits = {}
+
+            def stack_ok(a):   # the via stack's own pads keep spacing at this node (exact, where the quick maps say no)
+                if not belowblk[a[1], a[2]] and not viablk[a[0], a[1], a[2]]:
+                    return True
+                if (a[1], a[2]) not in fits:
+                    x, y = self.xy(a[1], a[2])
+                    fits[a[1], a[2]] = bool(vsh) and all(clear(ll, (x + r[0], y + r[1], x + r[2], y + r[3])) for ll, r in vsh
+                                                         if ll in (self.below, self.L[0]))
+                return fits[a[1], a[2]]
+            for kt, test in enumerate((lambda a: not blocked[a[0], a[1], a[2]] and (a[3] is None or isinstance(a[3], tuple) or stack_ok(a)),
+                                       lambda a: not blocked[a[0], a[1], a[2]],
+                                       lambda a: True)):
                 clean = {a for a in acc if test(a)}
                 if clean:
                     acc = clean
                     break
+            if kt and (inst, pin) in strict:
+                dirty.append((inst, pin))
             for k, i, j, _ in acc:
                 blocked[k, i, j] = False
             targets.append(acc)
+        if dirty:
+            e = NoPath(f'{net}: no clean access for {len(dirty)} part(s)', dirty[0]); e.dirty = dirty
+            raise e
         gmask = None
         if guide:
             gmask = np.zeros((nx, ny), bool)
@@ -942,13 +980,99 @@ def add_flow_vias(text, tech):
     return text, used
 
 
-def self_check(shapes, obstacles, tech, dbu, net):
+def rect_minus(r, cuts):
+    """the parts of rectangle r outside the rectangles in cuts"""
+    out = [r]
+    for c in cuts:
+        nxt = []
+        for a in out:
+            if not (a[0] < c[2] and c[0] < a[2] and a[1] < c[3] and c[1] < a[3]):
+                nxt.append(a); continue
+            x1, y1, x2, y2 = a
+            if x1 < c[0]:
+                nxt.append((x1, y1, c[0], y2))
+            if c[2] < x2:
+                nxt.append((c[2], y1, x2, y2))
+            xa, xb = max(x1, c[0]), min(x2, c[2])
+            if y1 < c[1]:
+                nxt.append((xa, y1, xb, c[1]))
+            if c[3] < y2:
+                nxt.append((xa, c[3], xb, y2))
+        out = nxt
+        if not out:
+            break
+    return out
+
+
+def own_metal(D, name):
+    """{layer: [rect]} the net's metal in the layout as given: its wiring and its pins"""
+    by = {}
+    for l, r in D.nets[name]['shapes']:
+        by.setdefault(l, []).append(tuple(r))
+    for inst, pin in D.nets[name]['conns']:
+        for l, r in D.pin_shapes(inst, pin):
+            by.setdefault(l, []).append(tuple(r))
+    return by
+
+
+def layout_gaps(D):
+    """{layer: {gap dbu: [pairs, run length dbu]}}: side-by-side wires of different nets (signal and power wiring, no
+    cell pins) on each routing layer that run next to each other for at least 4 wire widths, gap up to the LEF spacing
+    plus a pitch"""
+    T, u = D.tech, D.dbu
+    out = {}
+    for l in T.rorder:
+        Rl = T.routing[l]; w = Rl['width'] * u; lim = int(round((Rl.get('lef_spacing', Rl['spacing']) + Rl['pitch']) * u))
+        hor = Rl['dir'].startswith('H')
+        sh = []
+        for n, v in D.nets.items():
+            sh += [(r, n) for ll, r in v['shapes'] if ll == l]
+        sh += [(r, '*power*') for ll, r in D.special if ll == l]
+        q = []
+        for r, n in sh:
+            a0, a1, c0, c1 = (r[0], r[2], r[1], r[3]) if hor else (r[1], r[3], r[0], r[2])
+            if a1 - a0 >= 4 * w and c1 - c0 < a1 - a0:
+                q.append((c0, c1, a0, a1, n))
+        q = sorted(set(q))
+        res = {}
+        for i, (c0, c1, a0, a1, n) in enumerate(q):
+            for d0, d1, b0, b1, m in q[i + 1:]:
+                if d0 - c1 > lim:
+                    break
+                ov = min(a1, b1) - max(a0, b0)
+                if m == n or d0 <= c1 or ov < 4 * w:
+                    continue
+                x = res.setdefault(d0 - c1, [0, 0]); x[0] += 1; x[1] += ov
+        out[l] = res
+    return out
+
+
+def layout_spacing(D, min_pairs=3):
+    """{layer: um} routing layers whose LEF spacing the layout as given does not use: the LEF pitch leaves a smaller gap
+    between wires on neighbouring tracks (pitch - width), and at least min_pairs side-by-side wires of different nets
+    really have a gap in [pitch - width, LEF spacing) -- a multi-patterned layer, where the LEF number holds between
+    wires of one colour. The spacing is the smallest such gap"""
+    T, u = D.tech, D.dbu
+    out = {}
+    for l, gaps in layout_gaps(D).items():
+        Rl = T.routing[l]; sp = int(round(Rl.get('lef_spacing', Rl['spacing']) * u)); lo = int(round((Rl['pitch'] - Rl['width']) * u))
+        if not 0 < lo < sp:
+            continue
+        cand = sorted(g for g in gaps if lo <= g < sp)
+        if cand and sum(gaps[g][0] for g in cand) >= min_pairs:
+            out[l] = round(cand[0] / float(u), 6)
+    return out
+
+
+def self_check(shapes, obstacles, tech, dbu, net, own=None):
     """spacing / short check of the new shapes against everything else -> DRT-style report lines. obstacles:
     [(layer, rect)] or labeled [(layer, rect, owner, kind, ...)]; the kind (net, special, pin, obs, iopin, blockage)
     goes into the srcs line (obstacle:<kind>:...) so the flow can tell a clash with another net from one with a cell's
-    LEF abstract"""
+    LEF abstract. own {layer: [rect]}: the net's metal in the layout as given; only metal outside it is checked (a via
+    pad that lies on a wire the net already had adds no metal there, so it makes no new spacing)"""
     out = []
     by = {}
+    own = own or {}
     for it in obstacles:
         by.setdefault(it[0], []).append((it[1], it[3] if len(it) > 3 else 'net', it[2] if len(it) > 2 else ''))
     for l, r in shapes:
@@ -956,9 +1080,10 @@ def self_check(shapes, obstacles, tech, dbu, net):
         if not R:
             continue
         sp = int(round(R['spacing'] * dbu))
-        for o, kd, who in by.get(l, []):
-            if r[0] < o[2] + sp and o[0] < r[2] + sp and r[1] < o[3] + sp and o[1] < r[3] + sp:
-                kind = 'Short' if (r[0] < o[2] and o[0] < r[2] and r[1] < o[3] and o[1] < r[3]) else 'MetSpc'
+        parts = rect_minus(tuple(r), own[l]) if l in own else [r]
+        for o, kd, who in by.get(l, []) if parts else ():
+            if any(q[0] < o[2] + sp and o[0] < q[2] + sp and q[1] < o[3] + sp and o[1] < q[3] + sp for q in parts):
+                kind = 'Short' if any(q[0] < o[2] and o[0] < q[2] and q[1] < o[3] and o[1] < q[3] for q in parts) else 'MetSpc'
                 who = who.replace(' ', '_')
                 out.append(f'  violation type: {kind}\n    srcs: net:{net} obstacle:{kd}:{who}:{o}\n    bbox = ( {r[0] / dbu} , '
                            f'{r[1] / dbu} ) - ( {r[2] / dbu} , {r[3] / dbu} ) on Layer {l}')
@@ -1236,7 +1361,7 @@ def cell_boxes(D):
 PIN_LAYER_MODES = ('between-cells', 'all', 'keep', 'trim-safe', 'trim')
 
 
-def trim_pin_layer(D, R, name, pcs, pins, min_gap=3, safe=False, tol=0):
+def trim_pin_layer(D, R, name, pcs, pins, min_gap=3, safe=False, tol=0, stay=()):
     """The net's long wires on the pin layer (the layer below the signal layers, e.g. M1) cut between their contact
     points. On each wire a window (one via pad long on each side) is kept around every pin, via and short wire it
     touches and every pin it stops just short of (within tol); a stretch between two windows, or past the last one, is
@@ -1244,9 +1369,10 @@ def trim_pin_layer(D, R, name, pcs, pins, min_gap=3, safe=False, tol=0):
     adds coupling there); the router then reconnects the pieces on the signal layers.
     safe: a stretch is removed only between parts that each keep one of the net's own vias up to the signal layers, so
     every part is reached from above where the layout already reaches it (no new pin access).
+    stay: (wire rect, from, to) stretches that are not removed (route_one: next to a part the router cannot reach)
     -> ({id(piece): [pieces that replace it]}, [(layer, rect) removed], stats)"""
     T, u, low = D.tech, D.dbu, R.below
-    st = dict(gaps=0, um=0., wires=0)
+    st = dict(gaps=0, um=0., wires=0, keys=[])   # keys: [((wire rect, from, to), removed rect)] of the stretches removed
     if low is None:
         return {}, [], st
     P = T.routing[low]['pitch'] * u; gmin = min_gap * P; ccg = 2 * P
@@ -1288,7 +1414,7 @@ def trim_pin_layer(D, R, name, pcs, pins, min_gap=3, safe=False, tol=0):
                 add(sh[1], False)
 
         def couples(a, b):   # the stretch [a, b] is long enough and runs next to another net's wire on this layer
-            if b - a < gmin:
+            if b - a < gmin or (S[1], a, b) in stay:
                 return False
             for o in other:
                 oa, ob = (o[0], o[2]) if hor else (o[1], o[3])
@@ -1308,21 +1434,27 @@ def trim_pin_layer(D, R, name, pcs, pins, min_gap=3, safe=False, tol=0):
         if not win:   # no pin, via or short wire on it: a trunk between other wires, removed when it couples
             if couples(A0, A1):
                 out[id(p)] = []; cut.append(S); st['gaps'] += 1; st['um'] += (A1 - A0) / u; st['wires'] += 1
+                st['keys'].append(((S[1], A0, A1), S[1]))
             continue
-        merged = [list(win[0])]
+        merged = [list(win[0])]; ks = []
         for k, w in enumerate(win[1:], 1):
             prev = merged[-1]
             rm = couples(prev[1], w[0])
             if rm and safe:
                 rm = prev[2] and any(x[2] for x in win[k:])
             if rm:
-                merged.append(list(w))
+                ks.append((prev[1], w[0])); merged.append(list(w))
             else:
                 prev[1] = w[1]; prev[2] = prev[2] or w[2]
         if not couples(A0, merged[0][0]):
             merged[0][0] = A0
+        else:
+            ks.append((A0, merged[0][0]))
         if not couples(merged[-1][1], A1):
             merged[-1][1] = A1
+        else:
+            ks.append((merged[-1][1], A1))
+        st['keys'] += [((S[1], a, b), (a, C0, b, C1) if hor else (C0, a, C1, b)) for a, b in ks]
         if len(merged) == 1 and merged[0][0] == A0 and merged[0][1] == A1:
             continue
         new, kept_iv = [], []
@@ -1346,14 +1478,15 @@ def trim_pin_layer(D, R, name, pcs, pins, min_gap=3, safe=False, tol=0):
     return out, cut, st
 
 
-def split_terminals(D, R, name, min_pitches=3, pin_layer='keep'):
+def split_terminals(D, R, name, min_pitches=3, pin_layer='keep', stay=(), nextto=None):
     """Partial rip-up: keep the net's original pin-access wiring, remove its long segments on the signal layers.
     Returns (terminals [((inst, pin), shapes)], kept pieces as DEF tuples, summary). The kept wiring is legal in the
     original layout, so the router only reconnects the parts that hold the pins (a dense pin area is never entered).
     pin_layer: what happens to the net's wiring on the layer below the signal layers (the pin layer, e.g. M1):
     keep (all of it stays), between-cells (its long segments that do not lie inside one cell are removed too, so the
     router reconnects those parts on the signal layers; wiring inside a cell, which joins the device's own fingers,
-    stays), all (every long segment there is removed)."""
+    stays), all (every long segment there is removed), trim / trim-safe (trim_pin_layer; stay: stretches it keeps).
+    nextto (a dict): filled with {label of a part: [keys of the removed stretches next to it, shortest first]}."""
     T = D.tech; pcs = D.net_pieces(name); sig = set(R.L)
     pins = [((inst, pin), D.pin_shapes(inst, pin)) for inst, pin in D.nets[name]['conns']]
     pins = [p for p in pins if p[1]]
@@ -1373,7 +1506,7 @@ def split_terminals(D, R, name, min_pitches=3, pin_layer='keep'):
     # trim / trim-safe: the pin-layer wires are cut between their contact points (trim_pin_layer)
     trimmed, tst = {}, None
     if pin_layer in ('trim', 'trim-safe') and R.below:
-        trimmed, _, tst = trim_pin_layer(D, R, name, pcs, pins, min_pitches, pin_layer == 'trim-safe', tol)
+        trimmed, _, tst = trim_pin_layer(D, R, name, pcs, pins, min_pitches, pin_layer == 'trim-safe', tol, stay)
     keep = [p for p in pcs if p['kind'] != 'via' and not long_(p) and id(p) not in trimmed]
     keep += [q for v in trimmed.values() for q in v]
     base = [sh for p in keep for sh in p['shapes']] + [sh for _, s in pins for sh in s]
@@ -1409,6 +1542,12 @@ def split_terminals(D, R, name, min_pitches=3, pin_layer='keep'):
             continue   # a piece of the old trunk that holds no pin: removed too
         terms.append((ps[0][0], [sh for kind, k, s in c for sh in s]))
         kept += [keep[k] for kind, k, _ in c if kind == 'piece']
+        if nextto is not None and tst and tst['keys']:
+            mine = [r for _, _, s_ in c for l, r in s_ if l == R.below]; g = int(round(T.routing[R.below]['width'] * D.dbu))
+            ks = [(key[2] - key[1], key) for key, q in tst['keys'] if any(q[0] - g <= r[2] and r[0] - g <= q[2] and q[1] - g <= r[3]
+                                                                         and r[1] - g <= q[3] for r in mine)]
+            if ks:
+                nextto[ps[0][0]] = [k for _, k in sorted(ks)]
     if len(terms) < 2:
         raise RuntimeError(f'{name}: nothing to reroute with the pin access kept ({len(terms)} connected part(s))')
     out = [(p['layer'], p['pts'], p.get('via') or (('RECT', p['rel']) if p['kind'] == 'rect' else None)) for p in kept]
@@ -1418,6 +1557,8 @@ def split_terminals(D, R, name, min_pitches=3, pin_layer='keep'):
                            if nlow else '')
                         + (f'; pin layer {R.below} trimmed ({pin_layer}): {tst["gaps"]} stretch(es) on {tst["wires"]} wire(s) removed, '
                            f'{tst["um"]:.3f} um, reconnected on the signal layers' if tst and tst['gaps'] else '')
+                        + (f'; {len(stay)} more stretch(es) not cut, {sum(k[2] - k[1] for k in stay) / float(D.dbu):.3f} um (a part next '
+                           'to them has no access from above)' if stay else '')
                         + (f'; {sn} pin(s) taken as connected by their own wiring that stops within {tol / D.dbu:g} um of '
                            'the LEF pin (abstract does not match the layout)' if sn else ''))
 
@@ -1439,8 +1580,20 @@ def route_one(D, R, name, g, mode, logl):
         tries = [(p, mp) for p in dict.fromkeys(pls + ['keep']) for mp in (3, 8, 20)] if R.below else [('keep', mp) for mp in (3, 8, 20)]
         for pm, mp in tries:   # keep the short pieces first; if that fails, keep longer ones (less is rerouted)
             try:
-                terms, kept, how = split_terminals(D, R, name, mp, pm)
-                pieces, shapes = R.route_net(name, g, terms=terms)
+                # trim: a stretch next to a part the router cannot reach cleanly from above is put back (the shortest one
+                # first) and the rest is tried again, so one closed-in contact does not undo the whole trim
+                stay = set()
+                for rnd in range(80):
+                    nextto = {}
+                    terms, kept, how = split_terminals(D, R, name, mp, pm, stay, nextto)
+                    try:
+                        pieces, shapes = R.route_net(name, g, terms=terms, strict=set(nextto))
+                        break
+                    except NoPath as e3:
+                        back = {nextto[q][0] for q in (e3.dirty or [e3.pin, e3.also]) if q in nextto}
+                        if not back or rnd == 79:
+                            raise
+                        stay |= back
                 how = f'pin layer {pm}: {how}'
                 break
             except RuntimeError as e2:
@@ -1570,7 +1723,7 @@ def run(lefs, def_in, def_out, nets, layers, guide_file=None, log=None, drc=None
                         f'at {sp_}' + (f' ({", ".join(list(who)[:6])})' if who else ''))
             logl += [f'RELAX   attempt {k + 1} (ignoring {", ".join(d) or "nothing"}) failed: {why}' for k, (d, why) in enumerate(tried)]
         viol += self_check(shapes, [it for it in D.obstacle_items(name) if not (D.drop and D.drop_match(it, name))],
-                           T, D.dbu, name)
+                           T, D.dbu, name, own_metal(D, name))
         s, e = D.nets[name]['span']
         st = text[s:e]
         head = st.split('+')[0].rstrip().rstrip(';').rstrip()

@@ -284,25 +284,31 @@ def cut_section(case, T, R):
             sh = T.vias.get(used, [])
             say('         shapes (um): ' + '   '.join('%s %.4g x %.4g' % (l, r[2] - r[0], r[3] - r[1]) for l, r in sh))
         rows[c] = dict(v, via=used, source=src)
-    # the LEF text of the first cut layer and of the first one the design has no via of its own on
-    show = [c for c in cv][:1] + [c for c in cv if (cv[c]['below'], cv[c]['above']) not in R.def_vias][:1]
-    for c in dict.fromkeys(show):
-        m = re.search(r'^[ \t]*LAYER[ \t]+' + re.escape(c) + r'[ \t]*\r?\n.*?^[ \t]*END[ \t]+' + re.escape(c) + r'\b[^\n]*', t, re.M | re.S)
-        if m:
-            L = m.group(0).splitlines()
-            say('  LEF text of %s (%d lines%s):' % (c, len(L), ', first 18' if len(L) > 18 else ''))
-            for x in L[:18]:
-                say('    | ' + x.rstrip()[:118])
     dirs = list(dict.fromkeys(str(Path(x).parent) for x in (case.get('lef_inputs') or []) + [case.get('def_input') or case['def']]))
     vf = via_files(dirs, [str(C.REPO / 'out')])
-    say('  files next to the inputs that define vias (%s):' % ', '.join(dirs))
-    for f, a, b, c_, d in vf:
-        say('    %-48s %s' % ((f.parent.name + '/' + f.name)[-48:], ', '.join(x for x in ['%d VIA' % a if a else '', '%d VIARULE' % b if b else '',
-                                                                   '%d Virtuoso via def(s)' % c_ if c_ else '',
-                                                                   'DEF VIAS %d' % d if d else ''] if x)))
-    if not vf:
-        say('    none')
     return dict(cut_layers=rows, via_files=[(str(f), a, b, c_, d) for f, a, b, c_, d in vf])
+
+
+def rule_section(case, T, D, R, sig):
+    """section 0b: what the LEF says about the spacing of the pin layer and the lowest signal layers, and the gaps the
+    original layout has between wires of different nets there"""
+    t = Path((case.get('lef_inputs') or case['lefs'])[0]).read_text(errors='replace')
+    gaps = RT.layout_gaps(D); u = float(D.dbu); out = {}
+    say('\n=== 0b. spacing rules and what the original layout uses ===')
+    for l in ([R.below] if R.below else []) + list(sig)[:3]:
+        m = re.search(r'^[ \t]*LAYER[ \t]+' + re.escape(l) + r'[ \t]*\r?\n(.*?)^[ \t]*END[ \t]+' + re.escape(l) + r'\b', t, re.M | re.S)
+        rows = [re.sub(r'\s+', ' ', x).strip() for x in (m.group(1).splitlines() if m else ())]
+        keep = [x for x in rows if re.match(r'(MASK|AREA|MINWIDTH|SPACING|SPACINGTABLE|MINENCLOSEDAREA|WIDTH \S+ ;)', x)
+                or re.search(r'SAMEMASK|LEF58_SPACING|LEF58_MINSTEP|LEF58_AREA|LEF58_EOL|ENDOFLINE', x)]
+        Rl = T.routing[l]
+        g = sorted(gaps.get(l, {}).items())
+        say('  %-5s spacing used %.4g um%s; gaps between wires of different nets in the original layout (um x pairs): %s'
+            % (l, Rl['spacing'], ' (LEF %.4g)' % Rl['lef_spacing'] if 'lef_spacing' in Rl else '',
+               ', '.join('%.4g x%d' % (k / u, v[0]) for k, v in g[:8]) or 'none close'))
+        for x in keep[:7]:
+            say('    | ' + x[:112])
+        out[l] = dict(spacing=Rl['spacing'], lef_spacing=Rl.get('lef_spacing'), gaps={str(k / u): v for k, v in g}, lef=keep)
+    return out
 
 
 # ------------------------------------------------------------------------------------------- main
@@ -322,6 +328,9 @@ def main():
 def report(name, out, case):
     """print the probe of a finished flow output and write out/<case>/probe/report.txt + probe.json"""
     del OUT[:]
+    import os
+    if case.get('spacing'):
+        os.environ['ROUTER_SPACING'] = ','.join('%s=%g' % kv for kv in case['spacing'].items())
     T = RT.Tech(case['lefs'])
     D = RT.Design(str(out / 's1_import' / 'base.def'), T)
     u = D.dbu
@@ -342,6 +351,11 @@ def report(name, out, case):
         sec0 = cut_section(case, T, R)
     except Exception as e:   # noqa: BLE001  (the rest of the probe does not depend on it)
         say('\n=== 0. cut layers and via definitions ===\n  could not read them: %s' % str(e)[:200]); sec0 = {}
+
+    try:
+        sec0['rules'] = rule_section(case, T, D, R, sig)
+    except Exception as e:   # noqa: BLE001
+        say('  (spacing rules: %s)' % str(e)[:200])
 
     # 1. layers and vias
     say('\n=== 1. layers and vias ===')
@@ -401,18 +415,43 @@ def report(name, out, case):
             best = lab(m.get('pin_layer'), m.get('cc_weight', 0.))
             for v in m['variants']:
                 k = lab(v.get('pin_layer'), v.get('cc_weight', 0.))
-                x = var_stats.setdefault(k, dict(routes=0, valid=0, valid_none=0, best=0, fell_back=0, trimmed=0, trim_um=0., cc=0.))
+                x = var_stats.setdefault(k, dict(routes=0, valid=0, valid_none=0, best=0, fell_back=0, trimmed=0, trim_um=0., cc=0., back=0., kinds={}, valid_spacing=0))
                 x['routes'] += 1; x['valid'] += bool(v.get('valid'))
                 x['valid_none'] += bool((v.get('valid_by_level') or {}).get('none'))
                 x['best'] += k == best
                 x['fell_back'] += v.get('pin_layer') not in (None, 'keep') and v.get('pin_layer_used') == 'keep'
                 x['trimmed'] += (v.get('trim_um') or 0) > 0; x['trim_um'] += v.get('trim_um') or 0.
-                x['cc'] += v.get('net_cc_after_fF') or 0.
-        say('  each tree routed %d ways; per way: routes, valid (this level / none), best route of its tree, fell back to '
-            'keeping M1, trimmed M1, coupling of the net summed over the trees:' % len(var_stats))
+                x['cc'] += v.get('net_cc_after_fF') or 0.; x['back'] += v.get('trim_back_um') or 0.
+                x['valid_spacing'] += bool((v.get('valid_by_level') or {}).get('spacing'))
+                for kd in (v.get('new_violation_kinds') or {}):
+                    x['kinds'][kd] = x['kinds'].get(kd, 0) + 1
+        say('  each tree routed %d ways; per way: routes, valid (none / spacing), best route of its tree, fell back to '
+            'keeping M1, trimmed M1 (cut / wanted but put back), coupling of the net summed over the trees; new DRC (routes):'
+            % len(var_stats))
         for k, x in sorted(var_stats.items()):
-            say('    %-16s %4d routes  valid %4d / %4d  best %4d  fell back %4d  trimmed %4d (%.1f um)  coupling %8.1f'
-                % (k, x['routes'], x['valid'], x['valid_none'], x['best'], x['fell_back'], x['trimmed'], x['trim_um'], x['cc']))
+            say('    %-10s %4d routes  valid %3d/%3d  best %3d  fell back %3d  trimmed %3d (%.1f / %.1f um)  coupling %7.1f'
+                % (k, x['routes'], x['valid_none'], x['valid_spacing'], x['best'], x['fell_back'], x['trimmed'], x['trim_um'], x['back'], x['cc']))
+            if x['kinds']:
+                say('               new DRC: ' + ', '.join('%s %d' % kv for kv in sorted(x['kinds'].items(), key=lambda kv: -kv[1])[:5]))
+        say('  per net, the trim way: trees, M1 cut per tree / put back, valid none / spacing, coupling now -> best valid (none) / '
+            'best valid (spacing) / best of all; new DRC:')
+        pn = {}
+        for m in two:
+            for v in m['variants']:
+                if v.get('pin_layer') == 'trim' and not v.get('cc_weight'):
+                    pn.setdefault(m['net'], []).append((v, m))
+        for n, vv in sorted(pn.items(), key=lambda kv: -kv[1][0][1].get('net_cc_before_fF', 0.)):
+            lv = lambda v, k: (v.get('valid_by_level') or {}).get(k)
+            cc = lambda k: min((v['net_cc_after_fF'] for v, _ in vv if v.get('net_cc_after_fF') is not None and (k is None or lv(v, k))), default=None)
+            f1 = lambda c: '-' if c is None else '%.1f' % c
+            kinds = {}
+            for v, _ in vv:
+                for kd in (v.get('new_violation_kinds') or {}):
+                    kinds[kd] = kinds.get(kd, 0) + 1
+            say('    %-10s %2d trees  cut %5.2f / back %5.2f um  valid %2d/%2d  %6.1f -> %s / %s / %s   %s'
+                % (clean(n)[:10], len(vv), sum(v.get('trim_um') or 0. for v, _ in vv) / len(vv), sum(v.get('trim_back_um') or 0. for v, _ in vv) / len(vv),
+                   sum(1 for v, _ in vv if lv(v, 'none')), sum(1 for v, _ in vv if lv(v, 'spacing')), vv[0][1].get('net_cc_before_fF', 0.),
+                   f1(cc('none')), f1(cc('spacing')), f1(cc(None)), ', '.join('%s %d' % kv for kv in sorted(kinds.items(), key=lambda kv: -kv[1])[:2])))
     nets_out = {}
     tot_now = {}; tot_new = {}
     for n in tnets:
@@ -482,7 +521,7 @@ def report(name, out, case):
         if n in D.nets:
             pin_boxes[n] = [r for inst, pin in D.nets[n]['conns'] for _, r in D.pin_shapes(inst, pin)]
     near = 0.5 * u
-    stat = {}; byl = {}; ncand = {}
+    stat = {}; byl = {}; ncand = {}; exs = {}
     for r in routed:
         if r.get('kind') == 'default':
             continue
@@ -497,6 +536,13 @@ def report(name, out, case):
                     where = 'pin'
             s = stat.setdefault(k, dict(pin=0, route=0, cands=0))
             s[where] += 1
+            ob = re.search(r'obstacle:\w+:(.*?):\(([-\d, ]+)\)', v[1] or '')
+            if bb and lay in T.routing and ob:
+                q = [int(x) for x in ob.group(2).split(',')]; w = [int(round(c * u)) for c in bb]
+                dx = max(q[0] - w[2], w[0] - q[2], 0); dy = max(q[1] - w[3], w[1] - q[3], 0)
+                key = (k, lay, '%.4g' % (max(dx, dy) / float(u)))
+                e_ = exs.setdefault(key, [0, {}, set()]); e_[0] += 1; e_[2].add(clean(r['net']))
+                who = re.sub(r'^(net_|pin_)', '', ob.group(1)); e_[1][who] = e_[1].get(who, 0) + 1
             if lay:
                 byl.setdefault(k, {}); byl[k][lay] = byl[k].get(lay, 0) + 1
             if k not in seen:
@@ -509,6 +555,12 @@ def report(name, out, case):
             % (k, s['cands'], nc_all, tot, 100. * s['pin'] / tot, 100. * s['route'] / tot, pct_str(byl.get(k, {}), top=3)))
     if not stat:
         say('  none')
+    if exs:
+        say('  most frequent (kind, layer, gap um, spacing rule: shapes; against; nets):')
+        for (k, lay, gap), e_ in sorted(exs.items(), key=lambda kv: -kv[1][0])[:10]:
+            say('    %-18s %-4s gap %-6s rule %.4g: %4d; %s; nets %s'
+                % (k, lay, gap, T.routing[lay]['spacing'], e_[0],
+                   ', '.join('%s %d' % (clean(w)[:24], c) for w, c in sorted(e_[1].items(), key=lambda kv: -kv[1])[:2]), ', '.join(sorted(e_[2])[:5])))
     oc = sum(1 for m in M if m.get('kind') != 'default' and m.get('other_nets_changed'))
     nr = sum(1 for m in M if m.get('kind') != 'default' and not m.get('target_routed', True))
     if oc or nr:

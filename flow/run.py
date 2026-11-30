@@ -549,7 +549,7 @@ def s4_route(case, out, st):
 
     def one(job):
         i, c, rd, (pm, w) = job
-        key = dict(same, net=c['net'], guides=c['guides'], pin_layer=pm, cc_weight=w)
+        key = dict(same, net=c['net'], guides=c['guides'], pin_layer=pm, cc_weight=w, route_layers=ARGS.route_layers)
         jf = rd / 'job.json'
         try:
             old = json.loads(jf.read_text()) if jf.exists() else None
@@ -745,11 +745,22 @@ def vlabel(pm, w):
 
 
 def vsuffix(pm, w):
-    return ('' if pm == 'keep' else '__pin_' + pm) + (f'__cc{w:g}' if w else '')
+    return ('' if pm == 'keep' else '__pin_' + pm) + (f'__cc{w:g}' if w else '') + (f'__L{ARGS.route_layers}' if ARGS.route_layers else '')
 
 
 def venv(pm, w):
-    return dict(ROUTER_PIN_LAYER=pm, ROUTER_CC_WEIGHT=f'{float(w or 0):g}')
+    return dict(ROUTER_PIN_LAYER=pm, ROUTER_CC_WEIGHT=f'{float(w or 0):g}', ROUTER_MAX_LAYERS=str(ARGS.route_layers))
+
+
+def layout_spacing(case):
+    """{layer: um} the spacing the layout itself uses where it is smaller than the LEF number (--spacing layout,
+    built-in router; see router.layout_spacing)"""
+    if case.get('router') != 'builtin' or ARGS.spacing != 'layout':
+        return {}
+    sys.path.insert(0, str(C.FLOW / 'lib'))
+    import router as RT
+    os.environ['ROUTER_SPACING'] = ''
+    return RT.layout_spacing(RT.Design(str(case['def']), RT.Tech(case['lefs'])))
 
 
 def route_how(log):
@@ -768,6 +779,9 @@ def route_how(log):
         d['pin_layer_used'] = 'full rip-up'
     if g:
         d.update(trim_stretches=int(g.group(1)), trim_wires=int(g.group(2)), trim_um=float(g.group(3)))
+    b = re.search(r'; (\d+) more stretch\(es\) not cut, ([\d.]+) um', t)
+    if b:
+        d.update(trim_back=int(b.group(1)), trim_back_um=float(b.group(2)))
     return d
 
 
@@ -782,7 +796,7 @@ def pin_layer_arg(v):
         raise argparse.ArgumentTypeError(f'{v}: use a comma list of {", ".join(PIN_WAYS)}')
     return ','.join(ws)
 ROUTER_ENV = ('ROUTER_DROP_OBS', 'ROUTER_PIN_LAYER', 'ROUTER_CC_WEIGHT', 'ROUTER_MODE', 'ROUTER_PIN_SNAP', 'ROUTER_MAX_EXPAND',
-              'ROUTER_MAX_LAYERS')
+              'ROUTER_MAX_LAYERS', 'ROUTER_SPACING')
 
 
 def viol_kind(v):
@@ -849,7 +863,8 @@ def s5_extract(case, out, st):
         b = dict(max(ms, key=good))
         if len(ms) > 1:
             b['variants'] = [dict(pin_layer=m.get('pin_layer'), cc_weight=m.get('cc_weight', 0.), pin_layer_used=m.get('pin_layer_used'),
-                                  trim_um=m.get('trim_um', 0.), valid=m.get('valid'), valid_by_level=m.get('valid_by_level'), U=m.get('U'),
+                                  trim_um=m.get('trim_um', 0.), trim_back=m.get('trim_back', 0), trim_back_um=m.get('trim_back_um', 0.),
+                                  new_violation_kinds=m.get('new_violation_kinds'), valid=m.get('valid'), valid_by_level=m.get('valid_by_level'), U=m.get('U'),
                                   new_violations=m.get('new_violations'), net_cc_after_fF=m.get('net_cc_after_fF'), wl_um=m.get('wl_um'),
                                   vias=m.get('vias'), dir=m['dir']) for m in ms]
         rows.append(b)
@@ -1280,6 +1295,13 @@ def main():
                          'not match the layout; clashes with other nets, power or I/O pins are not); spacing (default: also '
                          'every spacing violation; shorts with other nets / power still not); all (every violation). '
                          'Tolerated ones are counted in the report and in s6_apply/apply.json')
+    ap.add_argument('--spacing', default='layout', choices=['layout', 'lef'],
+                    help='built-in router: the wire spacing of a layer. layout (default): where the LEF pitch leaves less room '
+                         'between neighbouring tracks than the LEF spacing and the original layout really has wires of different '
+                         'nets that close (a multi-patterned layer), that gap; lef: the LEF number on every layer')
+    ap.add_argument('--route-layers', type=int, default=0, metavar='N',
+                    help='built-in router: the candidate reroutes use only the lowest N signal layers (0 = all; e.g. 2 = M2-M3 '
+                         'when the signal layers start at M2)')
     ap.add_argument('--apply-tries', type=int, default=3, metavar='N',
                     help='final layout: when a net\'s best tree is rejected while combining (DRC against the reroutes kept '
                          'before it, other net changed, no further gain), try its next-best valid trees, up to N (default 3)')
@@ -1326,6 +1348,17 @@ def main():
     except C.StageError as e:
         print(f'ERROR: {e}'); sys.exit(2)
     CU = 'um (proxy)' if case['rules'] == 'proxy' else 'fF'
+    os.environ['ROUTER_MAX_LAYERS'] = '0'   # s1 / s2 use every signal layer; s4 / s6 pass --route-layers to each route
+    try:
+        case['spacing'] = layout_spacing(case)
+    except Exception as e:   # noqa: BLE001
+        case['spacing'] = {}
+        print(f'  note: the spacing the layout uses could not be read ({str(e)[:200]}); the LEF spacing is used')
+    os.environ['ROUTER_SPACING'] = ','.join(f'{l}={v:g}' for l, v in case['spacing'].items())
+    if case['spacing']:
+        print('  note: wires of different nets lie closer than the LEF spacing in the original layout (multi-patterned layers); '
+              'the router and its check use the gap found there: ' + ', '.join(f'{l} {v:g} um' for l, v in case['spacing'].items())
+              + '  (--spacing lef: use the LEF number)')
     out = Path(ARGS.out or C.REPO / 'out' / ARGS.case).resolve(); out.mkdir(parents=True, exist_ok=True)
     try:   # the setup this run uses (LEF copies, layers, router): read by flow/probe.py
         (out / 'case.json').write_text(json.dumps(case, indent=1, default=str))
@@ -1357,12 +1390,16 @@ def main():
         sys.exit(check_obs(case, out, ARGS.check_obs))
     # ranking settings: finished s3+ stages are reused only for the same policy / adapter / compare / route
     sel = dict(policy=ARGS.policy, adapter=ARGS.adapter, compare=ARGS.compare, route=ARGS.route, trees=ARGS.trees,
-               drc_relax=ARGS.drc_relax, apply_tries=ARGS.apply_tries, pin_layer=ARGS.pin_layer, cc_weight=ARGS.cc_weight)
+               drc_relax=ARGS.drc_relax, apply_tries=ARGS.apply_tries, pin_layer=ARGS.pin_layer, cc_weight=ARGS.cc_weight,
+               spacing=ARGS.spacing, route_layers=ARGS.route_layers)
     disk_note(out)
     self_f = out / 'selection.json'; old_sel = json.loads(self_f.read_text()) if self_f.exists() else None
     if not ARGS.start and not ARGS.only and C.stage_ok(out, 's2_candidates') and old_sel is not None and old_sel.get('trees') != ARGS.trees:
         ARGS.start = 's2_candidates'
         print(f'candidate trees per net changed ({old_sel.get("trees")} -> {ARGS.trees}): re-running from s2_candidates')
+    elif not ARGS.start and not ARGS.only and C.stage_ok(out, 's2_candidates') and old_sel is not None and old_sel.get('spacing', ARGS.spacing) != ARGS.spacing:
+        ARGS.start = 's2_candidates'
+        print(f'spacing changed ({old_sel.get("spacing")} -> {ARGS.spacing}): re-running from s2_candidates')
     elif not ARGS.start and not ARGS.only and C.stage_ok(out, 's3_score') and old_sel != sel:
         sc_rows = json.loads((out / 's3_score/scores.json').read_text())['rows']
         need_llm = uses_llm() and (not sc_rows or 'llm' not in sc_rows[0] or (old_sel or {}).get('adapter') != ARGS.adapter)
