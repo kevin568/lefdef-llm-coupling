@@ -192,6 +192,34 @@ def design_metrics(geo, sp):
     return dict(cc_fF=sp['total_cc'], wl_um=sum(v['wl_dbu'] for v in sig) / geo['dbu'], vias=sum(v['vias'] for v in sig))
 
 
+def layer_wl(net, dbu):
+    """Centreline wire length of one net per layer (um), counted the same way as wl_dbu in export_geo.py."""
+    w = {}
+    for s in net.get('shapes', []):
+        r = s['rect']; dx, dy = r[2] - r[0], r[3] - r[1]
+        w[s['layer']] = w.get(s['layer'], 0.) + (max(dx, dy) - min(dx, dy)) / dbu
+    return w
+
+
+def wire_by_net(base_geo, geo, targets, kept):
+    """Every signal net whose wire length or via count differs between two layouts, largest decrease first.
+    The rows add up to the design wire-length change (nets left out did not change)."""
+    rows = []
+    for n in sorted(set(base_geo['nets']) | set(geo['nets'])):
+        b, a = base_geo['nets'].get(n, {}), geo['nets'].get(n, {})
+        if (b or a).get('signal_type') not in C.SIG:
+            continue
+        wb, wa = b.get('wl_dbu', 0) / base_geo['dbu'], a.get('wl_dbu', 0) / geo['dbu']
+        if abs(wa - wb) < 1e-6 and b.get('vias', 0) == a.get('vias', 0):
+            continue
+        lb, la = layer_wl(b, base_geo['dbu']), layer_wl(a, geo['dbu'])
+        rows.append(dict(net=n, role='kept' if n in kept else ('target' if n in targets else 'other'),
+                         wl_before_um=wb, wl_after_um=wa, vias_before=b.get('vias', 0), vias_after=a.get('vias', 0),
+                         by_layer={l: [round(lb.get(l, 0.), 3), round(la.get(l, 0.), 3)] for l in sorted(set(lb) | set(la))
+                                   if abs(la.get(l, 0.) - lb.get(l, 0.)) >= 1e-6}))
+    return sorted(rows, key=lambda x: x['wl_after_um'] - x['wl_before_um'])
+
+
 def pm_nets(geo):
     return {n: [(2 * geo['layers'][s['layer']]['level'], 0, s['rect']) for s in v['shapes']]
             for n, v in geo['nets'].items() if v['signal_type'] in C.SIG}
@@ -903,16 +931,16 @@ def s6_apply(case, out, st):
         for n in opts:
             opts[n].sort(key=lambda r: -S[r['candidate_id']][key])
             opts[n] = opts[n][:max(1, ARGS.apply_tries)]
-    if ARGS.apply_default:   # the router's own reroute of a net (s2), tried after the policy's trees when it is valid
-        for r in M['rows']:
-            if r['kind'] == 'default' and r.get('valid') and r['U'] > 0:
-                opts.setdefault(r['net'], []).append(r)
     else:   # the policy's top tree per net (other rankers' picks, routed for --compare, are not used here)
         meas = {r['candidate_id']: r for r in M['rows']}
         for n, c in top1([c for c in cand.values() if c['kind'] != 'default'], S, key).items():
             r = meas.get(c['candidate_id'])
             if r and r.get('valid') and r['U'] > 0:
                 opts[n] = [r]
+    if ARGS.apply_default:   # the router's own reroute of a net (s2), tried after the policy's trees when it is valid
+        for r in M['rows']:
+            if r['kind'] == 'default' and r.get('valid') and r['U'] > 0:
+                opts.setdefault(r['net'], []).append(r)
     order = sorted(opts, key=lambda n: -opts[n][0]['U'])
     known = known_violations(case, out)
     base_sp = spef.read(b / 'base.spef'); base_geo = json.loads((b / 'geo.json').read_text())
@@ -972,7 +1000,9 @@ def s6_apply(case, out, st):
                 cc_change_pct=rel(cur_m['cc_fF'], base['cc_fF']), wl_change_pct=rel(cur_m['wl_um'], base['wl_um']),
                 via_change=cur_m['vias'] - base['vias'], tried=len(queue), attempts=len(steps), accepted=len(acc), nets=nets, drc_relax=ARGS.drc_relax,
                 tolerated_violations=sum(sum(s.get('tolerated_violations', {}).values()) for s in acc),
-                final_def=str(d / 'final.def'), final_spef=str(d / 'final.spef'), steps=steps)
+                final_def=str(d / 'final.def'), final_spef=str(d / 'final.spef'), steps=steps,
+                wire_by_net=wire_by_net(base_geo, cur_geo, set(json.loads((out / 's2_candidates/candidates.json').read_text())['nets']),
+                                        {x['net'] for x in nets}))
     (d / 'apply.json').write_text(json.dumps(summ, indent=1))
     st.info.update(tried=len(queue), attempts=len(steps), accepted=len(acc), cc_before_fF=round(base['cc_fF'], 3), cc_after_fF=round(cur_m['cc_fF'], 3),
                    cc_change_pct=round(summ['cc_change_pct'], 2), drc_relax=ARGS.drc_relax, tolerated_violations=summ['tolerated_violations'])
@@ -994,6 +1024,27 @@ def key_metrics(case, out, nets, final_sp=None):
         target_nets=dict(n=len(pool), cc_before_fF=sum(tb.values()), cc_after_fF=sum(ta.values()),
                          change_pct=rel(sum(ta.values()), sum(tb.values())), selection=case.get('net_regex') or f'top {len(pool)} by coupling'),
         worst_net=dict(before=[wb, tb.get(wb, 0.)], after=[wa, ta.get(wa, 0.)]))
+
+
+def print_wire_by_net(A):
+    W = A.get('wire_by_net')
+    if W is None:
+        return
+    b, f = A['baseline'], A['final']; tot = f['wl_um'] - b['wl_um']
+    print('')
+    print(f'=== wire length by net: every net whose wire or vias changed, largest decrease first (rows add up to the design total) ===')
+    print(f'  {"net":20s} {"role":6s} {"wire before -> after (um)":>26s} {"change":>9s} {"share":>6s} {"vias":>11s}   change per layer (um)')
+    for x in W:
+        dw = x['wl_after_um'] - x['wl_before_um']
+        sh = f'{100. * dw / tot:5.0f}%' if abs(tot) > 1e-9 else '    -'
+        lay = '  '.join(f'{l} {v[1] - v[0]:+.2f}' for l, v in x['by_layer'].items())
+        print(f'  {x["net"][:20]:20s} {x["role"]:6s} {x["wl_before_um"]:11.2f} -> {x["wl_after_um"]:10.2f} {dw:+9.2f} {sh} '
+              f'{x["vias_before"]:4d} -> {x["vias_after"]:<4d}   {lay}')
+    sw = sum(x['wl_after_um'] - x['wl_before_um'] for x in W); sv = sum(x['vias_after'] - x['vias_before'] for x in W)
+    print(f'  {"sum of the rows":27s} {sw:+30.2f}        {sv:+5d} vias')
+    print(f'  {"design total":27s} {tot:+30.2f}        {f["vias"] - b["vias"]:+5d} vias   '
+          f'({b["wl_um"]:.1f} -> {f["wl_um"]:.1f} um, {A["wl_change_pct"]:+.2f}%; roles: kept = rerouted and kept, '
+          f'target = examined but not kept, other = not examined)')
 
 
 def load_apply(case, out):
@@ -1487,6 +1538,7 @@ def main():
         for n, s in last.items():
             if not s['accepted']:
                 print(f'    not kept {n[:20]:<20} {s.get("try_", 1)} tree(s) tried, last: {s["reason"][:110]}')
+        print_wire_by_net(A)
     R = json.loads((out / 'report.json').read_text()) if (out / 'report.json').exists() else {}
     if R.get('rankers'):
         print('\n=== rankers on the same candidates (top tree per net, each rerouted alone; kept = valid and U>0) ===')

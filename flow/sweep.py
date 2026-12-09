@@ -124,6 +124,11 @@ def table(rows, path):
         if used:
             L.append(f'  {"":16s} {"":8s} kept nets rerouted with M1 trimmed: ' + ', '.join(
                 f'{x["net"]} ({x.get("pin_layer_used") or x["pin_layer"]}, {x.get("trim_um", 0):.2f} um cut)' for x in used))
+        W = A.get('wire_by_net')
+        if W:   # largest wire-length decreases first; the full table is in the way's run.log
+            dw = [(x['net'], x['wl_after_um'] - x['wl_before_um']) for x in W]
+            L.append(f'  {"":16s} {"":8s} wire change by net (um): ' + ', '.join(f'{n} {v:+.1f}' for n, v in dw[:5])
+                     + (f', {len(dw) - 5} more nets {sum(v for _, v in dw[5:]):+.1f}' if len(dw) > 5 else ''))
     Path(path).write_text('\n'.join(L) + '\n')
 
 
