@@ -184,7 +184,13 @@ What is decided for you (each can be overridden):
   one colour), and where the original layout has at least 3 pairs of wires of different nets that close, the router and
   its check use the smallest such gap; colours are not assigned. `lef`: the LEF number on every layer. New DRC is
   counted only for new metal: a via pad on a wire the net already had adds no metal there.
-- **Fewer layers** (`--route-layers N`): the candidate reroutes use only the lowest N signal layers (2 = M2-M3).
+- **Layer limits** (`--route-layers N[,N]`, built-in router, default `0,2`): every candidate tree is routed once per
+  value, using only the lowest N signal layers (0 = all; 2 = M2-M3), and the best measured route counts for that tree.
+  The vias made for empty upper layers are bigger and can block a pin access that works on M2-M3, so routing a tree
+  both ways keeps legal routes that the all-layer route alone loses. `--route-layers 0` routes on every layer only.
+- **Router-default fallback** (final layout): a net none of whose trees is kept may still take the router's own
+  reroute from s2 when that one is valid and lowers coupling; it is tried after the policy's trees and marked
+  `kind: default` in `s6_apply/apply.json` (`--no-apply-default` turns it off).
 - **Router coupling cost** (`--cc-weight W`, built-in router, default 0 = off): each pitch of new wire that runs within
   2 pitches of another net on the same layer costs W more, so routes prefer free tracks and empty layers. A comma list
   routes every tree once per weight. Off by default: the tree (topology) the LLM picks is what lowers coupling.

@@ -410,11 +410,11 @@ def report(name, out, case):
     two = [m for m in M if m.get('variants')]
     var_stats = {}
     if two:   # every tree routed several ways (s4 variants): what each way did and how often it gave the best route
-        lab = lambda pm, w: (pm or 'keep') + ('+cc%g' % w if w else '')
+        lab = lambda pm, w, L=0: (pm or 'keep') + ('+cc%g' % w if w else '') + ('/L%d' % L if L else '')
         for m in two:
-            best = lab(m.get('pin_layer'), m.get('cc_weight', 0.))
+            best = lab(m.get('pin_layer'), m.get('cc_weight', 0.), m.get('route_layers', 0))
             for v in m['variants']:
-                k = lab(v.get('pin_layer'), v.get('cc_weight', 0.))
+                k = lab(v.get('pin_layer'), v.get('cc_weight', 0.), v.get('route_layers', 0))
                 x = var_stats.setdefault(k, dict(routes=0, valid=0, valid_none=0, best=0, fell_back=0, trimmed=0, trim_um=0., cc=0., back=0., kinds={}, valid_spacing=0))
                 x['routes'] += 1; x['valid'] += bool(v.get('valid'))
                 x['valid_none'] += bool((v.get('valid_by_level') or {}).get('none'))

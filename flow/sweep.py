@@ -11,6 +11,8 @@ output folder, with its final layout and the probe printed):
   low2, low2/heuristic, low2/random
               trim, but the reroutes use only the 2 lowest signal layers (M2-M3: the layers the layout itself uses; the
               empty layers above give every tree a free path, so this is where the choice of the tree counts)
+  (every other way routes each tree twice, on all signal layers and on M2-M3 only, and keeps the better route:
+   run.py --route-layers 0,2, the default)
   trim+cc4    keep / trim-safe / trim routes, with the router's coupling cost (weight 4) -- only with --cc 4
   trim/heuristic, trim/random   the trim way, final layout picked by the heuristic / at random (LLM comparison)
   trim        keep / trim-safe / trim routes, final layout picked by the LLM

@@ -540,16 +540,16 @@ def s4_route(case, out, st):
     # built-in router: every tree is routed once per variant -- its pin-layer wiring kept / trimmed (--pin-layer) and,
     # when asked, with the router's coupling cost (--cc-weight); s5 keeps the best route of each tree
     vs = variants(case)
-    jobs = [(i, c, st.dir / 'runs' / (f'{i:03d}_{safe(c["candidate_id"])}' + vsuffix(pm, w)), (pm, w))
-            for i, c in enumerate(pick) for pm, w in vs]
+    jobs = [(i, c, st.dir / 'runs' / (f'{i:03d}_{safe(c["candidate_id"])}' + vsuffix(pm, w, L)), (pm, w, L))
+            for i, c in enumerate(pick) for pm, w, L in vs]
     # a route left by an interrupted run is reused only when it was made the same way (router code, its settings,
     # the layout, the LEFs, the tree); anything else is routed and measured again
     same = dict(code=code_hashes()['s1_import'], env={k: os.environ.get(k, '') for k in ROUTER_ENV}, def_sha256=C.sha256(base_def),
                 lefs=[C.sha256(l) for l in case['lefs']], router=case.get('router'), layers=case['layers'])
 
     def one(job):
-        i, c, rd, (pm, w) = job
-        key = dict(same, net=c['net'], guides=c['guides'], pin_layer=pm, cc_weight=w, route_layers=ARGS.route_layers)
+        i, c, rd, (pm, w, L) = job
+        key = dict(same, net=c['net'], guides=c['guides'], pin_layer=pm, cc_weight=w, route_layers=L)
         jf = rd / 'job.json'
         try:
             old = json.loads(jf.read_text()) if jf.exists() else None
@@ -561,23 +561,23 @@ def s4_route(case, out, st):
         for f in ('out.def', 'route.log', 'drc.rpt', 'out.spef', 'geo.json', 'metrics.json', 'extract.log', 'export.log', 'job.json'):
             if (rd / f).exists():
                 (rd / f).unlink()
-        route_job(case, base_def, [c['net']], 'guide', rd, {c['net']: c['guides']}, env=venv(pm, w))
+        route_job(case, base_def, [c['net']], 'guide', rd, {c['net']: c['guides']}, env=venv(pm, w, L))
         jf.write_text(json.dumps(key)); return rd
     failures = []
     with ThreadPoolExecutor(ARGS.jobs) as ex:
         futs = [(j, ex.submit(one, j)) for j in jobs]
-        for (i, c, rd, (pm, w)), fu in futs:
+        for (i, c, rd, (pm, w, L)), fu in futs:
             try:
                 fu.result()
             except C.StageError as e:
-                failures.append(dict(candidate_id=c['candidate_id'], pin_layer=pm, cc_weight=w, error=str(e).splitlines()[0],
+                failures.append(dict(candidate_id=c['candidate_id'], pin_layer=pm, cc_weight=w, route_layers=L, error=str(e).splitlines()[0],
                                      log=str(rd / 'route.log')))
-    routed = [dict(candidate_id=c['candidate_id'], net=c['net'], kind=c['kind'], dir=str(rd), pin_layer=pm, cc_weight=w)
-              for i, c, rd, (pm, w) in jobs if (rd / 'out.def').exists()]
+    routed = [dict(candidate_id=c['candidate_id'], net=c['net'], kind=c['kind'], dir=str(rd), pin_layer=pm, cc_weight=w, route_layers=L)
+              for i, c, rd, (pm, w, L) in jobs if (rd / 'out.def').exists()]
     routed += [dict(candidate_id=c['candidate_id'], net=c['net'], kind='default', dir=c['route_dir'], pin_layer='keep', cc_weight=0.)
                for c in P['candidates'] if c['kind'] == 'default']
     (st.dir / 'routed.json').write_text(json.dumps(dict(routed=routed, failures=failures), indent=1))
-    st.info.update(routed=len(routed), failures=len(failures), variants=' '.join(vlabel(pm, w) for pm, w in vs))
+    st.info.update(routed=len(routed), failures=len(failures), variants=' '.join(vlabel(pm, w, L) for pm, w, L in vs))
     if failures:
         logs = [f['log'] for f in failures]
         diag = route_diagnosis(logs, st.dir / 'diagnosis.txt') or route_errors(logs)
@@ -728,28 +728,34 @@ def check_obs(case, out, which):
 
 
 def variants(case):
-    """how s4 routes each tree: [(pin-layer way, router coupling weight)] -- the pin-layer wiring kept and each way of
-    --pin-layer, each with every --cc-weight (built-in router; OpenROAD: one route)"""
+    """how s4 routes each tree: [(pin-layer way, router coupling weight, layer limit)] -- the pin-layer wiring kept and
+    each way of --pin-layer, each with every --cc-weight and every --route-layers limit (built-in router; OpenROAD: one
+    route). s5 keeps the best route of each tree (valid first, then U)."""
     if case.get('router') != 'builtin':
-        return [('keep', 0.)]
+        return [('keep', 0., 0)]
     pms = list(dict.fromkeys(['keep'] + [m for m in ARGS.pin_layer.split(',') if m]))
-    return [(pm, w) for w in cc_weights() for pm in pms]
+    return [(pm, w, L) for L in layer_limits() for w in cc_weights() for pm in pms]
+
+
+def layer_limits():
+    """--route-layers as a list of ints (0 = every signal layer)"""
+    return list(dict.fromkeys(int(x) for x in str(ARGS.route_layers).split(',') if x.strip() != '')) or [0]
 
 
 def cc_weights():
     return list(dict.fromkeys(float(x) for x in str(ARGS.cc_weight).split(',') if x.strip() != ''))
 
 
-def vlabel(pm, w):
-    return pm + (f'+cc{w:g}' if w else '')
+def vlabel(pm, w, L=0):
+    return pm + (f'+cc{w:g}' if w else '') + (f'/L{L}' if L else '')
 
 
-def vsuffix(pm, w):
-    return ('' if pm == 'keep' else '__pin_' + pm) + (f'__cc{w:g}' if w else '') + (f'__L{ARGS.route_layers}' if ARGS.route_layers else '')
+def vsuffix(pm, w, L=0):
+    return ('' if pm == 'keep' else '__pin_' + pm) + (f'__cc{w:g}' if w else '') + (f'__L{L}' if L else '')
 
 
-def venv(pm, w):
-    return dict(ROUTER_PIN_LAYER=pm, ROUTER_CC_WEIGHT=f'{float(w or 0):g}', ROUTER_MAX_LAYERS=str(ARGS.route_layers))
+def venv(pm, w, L=0):
+    return dict(ROUTER_PIN_LAYER=pm, ROUTER_CC_WEIGHT=f'{float(w or 0):g}', ROUTER_MAX_LAYERS=str(int(L or 0)))
 
 
 def layout_spacing(case):
@@ -862,7 +868,8 @@ def s5_extract(case, out, st):
     for cid, ms in by.items():
         b = dict(max(ms, key=good))
         if len(ms) > 1:
-            b['variants'] = [dict(pin_layer=m.get('pin_layer'), cc_weight=m.get('cc_weight', 0.), pin_layer_used=m.get('pin_layer_used'),
+            b['variants'] = [dict(pin_layer=m.get('pin_layer'), cc_weight=m.get('cc_weight', 0.), route_layers=m.get('route_layers', 0),
+                                  pin_layer_used=m.get('pin_layer_used'),
                                   trim_um=m.get('trim_um', 0.), trim_back=m.get('trim_back', 0), trim_back_um=m.get('trim_back_um', 0.),
                                   new_violation_kinds=m.get('new_violation_kinds'), valid=m.get('valid'), valid_by_level=m.get('valid_by_level'), U=m.get('U'),
                                   new_violations=m.get('new_violations'), net_cc_after_fF=m.get('net_cc_after_fF'), wl_um=m.get('wl_um'),
@@ -872,7 +879,7 @@ def s5_extract(case, out, st):
     ch = {}
     for m in rows:
         if m['kind'] != 'default':
-            k = vlabel(m.get('pin_layer') or 'keep', m.get('cc_weight', 0.)); ch[k] = ch.get(k, 0) + 1
+            k = vlabel(m.get('pin_layer') or 'keep', m.get('cc_weight', 0.), m.get('route_layers', 0)); ch[k] = ch.get(k, 0) + 1
     st.info['chosen_variant'] = ch
     (st.dir / 'measurements.json').write_text(json.dumps(dict(baseline=base, rows=rows), indent=1))
     st.info.update(measured=len(rows), valid=sum(bool(r.get('valid')) for r in rows), drc_relax=ARGS.drc_relax)
@@ -896,6 +903,10 @@ def s6_apply(case, out, st):
         for n in opts:
             opts[n].sort(key=lambda r: -S[r['candidate_id']][key])
             opts[n] = opts[n][:max(1, ARGS.apply_tries)]
+    if ARGS.apply_default:   # the router's own reroute of a net (s2), tried after the policy's trees when it is valid
+        for r in M['rows']:
+            if r['kind'] == 'default' and r.get('valid') and r['U'] > 0:
+                opts.setdefault(r['net'], []).append(r)
     else:   # the policy's top tree per net (other rankers' picks, routed for --compare, are not used here)
         meas = {r['candidate_id']: r for r in M['rows']}
         for n, c in top1([c for c in cand.values() if c['kind'] != 'default'], S, key).items():
@@ -911,11 +922,14 @@ def s6_apply(case, out, st):
     for n in order:
         for t, r in enumerate(opts[n]):
             sd = d / 'steps' / (f'{i:02d}_{safe(n)}' + ('' if t == 0 else f'_try{t + 1}')); i += 1
-            rec = dict(step=i - 1, net=n, try_=t + 1, candidate_id=r['candidate_id'], single_U=r['U'], dir=str(sd),
-                       pin_layer=r.get('pin_layer') or 'keep', cc_weight=r.get('cc_weight', 0.))
+            rec = dict(step=i - 1, net=n, try_=t + 1, candidate_id=r['candidate_id'], kind=r['kind'], single_U=r['U'], dir=str(sd),
+                       pin_layer=r.get('pin_layer') or 'keep', cc_weight=r.get('cc_weight', 0.), route_layers=r.get('route_layers', 0))
             try:
-                route_job(case, cur_def, [n], 'guide', sd, {n: cand[r['candidate_id']]['guides']},
-                          env=venv(r.get('pin_layer') or 'keep', r.get('cc_weight', 0.)))
+                if r['kind'] == 'default':   # no tree: the router picks the path itself, the same way as in s2
+                    route_job(case, cur_def, [n], 'default', sd)
+                else:
+                    route_job(case, cur_def, [n], 'guide', sd, {n: cand[r['candidate_id']]['guides']},
+                              env=venv(r.get('pin_layer') or 'keep', r.get('cc_weight', 0.), r.get('route_layers', 0)))
                 extract_job(case, sd / 'out.def', sd / 'out.spef', sd / 'extract.log')
                 export_job(case, sd / 'out.def', sd / 'geo.json', sd / 'export.log')
             except C.StageError as e:
@@ -951,7 +965,7 @@ def s6_apply(case, out, st):
     nets = [dict(net=s['net'], candidate_id=s['candidate_id'], cc_before_fF=base_sp['per_net_cc'].get(s['net'], 0.),
                  cc_after_fF=cur_sp['per_net_cc'].get(s['net'], 0.), wl_before_um=nwl(base_geo, s['net']),
                  wl_after_um=nwl(cur_geo, s['net']), try_=s['try_'], pin_layer=s.get('pin_layer'), cc_weight=s.get('cc_weight', 0.),
-                 pin_layer_used=s.get('pin_layer_used'), trim_um=s.get('trim_um', 0.)) for s in acc]
+                 pin_layer_used=s.get('pin_layer_used'), trim_um=s.get('trim_um', 0.), route_layers=s.get('route_layers', 0)) for s in acc]
     queue = order
     rel = lambda a, z: 100. * (a - z) / z if z else 0.
     summ = dict(policy=ARGS.policy, key_metrics=key_metrics(case, out, nets, cur_sp), baseline={k: base[k] for k in ('cc_fF', 'wl_um', 'vias')}, final=cur_m, U=C.utility(cur_m, base),
@@ -1299,9 +1313,14 @@ def main():
                     help='built-in router: the wire spacing of a layer. layout (default): where the LEF pitch leaves less room '
                          'between neighbouring tracks than the LEF spacing and the original layout really has wires of different '
                          'nets that close (a multi-patterned layer), that gap; lef: the LEF number on every layer')
-    ap.add_argument('--route-layers', type=int, default=0, metavar='N',
-                    help='built-in router: the candidate reroutes use only the lowest N signal layers (0 = all; e.g. 2 = M2-M3 '
-                         'when the signal layers start at M2)')
+    ap.add_argument('--route-layers', default='0,2', metavar='N[,N]',
+                    help='built-in router: every tree is routed once per value, using only the lowest N signal layers (0 = all; '
+                         '2 = M2-M3 when the signal layers start at M2); s5 keeps the best route of each tree. Default 0,2: '
+                         'all layers and the layers the layout itself uses (the vias made for the empty upper layers are bigger '
+                         'and can block a pin access that works on M2-M3)')
+    ap.add_argument('--no-apply-default', dest='apply_default', action='store_false',
+                    help="final layout: do not fall back to the router's own reroute of a net (s2) when none of the "
+                         "policy's trees for that net is kept (default: tried last, after the policy's trees)")
     ap.add_argument('--apply-tries', type=int, default=3, metavar='N',
                     help='final layout: when a net\'s best tree is rejected while combining (DRC against the reroutes kept '
                          'before it, other net changed, no further gain), try its next-best valid trees, up to N (default 3)')
@@ -1390,7 +1409,7 @@ def main():
         sys.exit(check_obs(case, out, ARGS.check_obs))
     # ranking settings: finished s3+ stages are reused only for the same policy / adapter / compare / route
     sel = dict(policy=ARGS.policy, adapter=ARGS.adapter, compare=ARGS.compare, route=ARGS.route, trees=ARGS.trees,
-               drc_relax=ARGS.drc_relax, apply_tries=ARGS.apply_tries, pin_layer=ARGS.pin_layer, cc_weight=ARGS.cc_weight,
+               drc_relax=ARGS.drc_relax, apply_tries=ARGS.apply_tries, apply_default=ARGS.apply_default, pin_layer=ARGS.pin_layer, cc_weight=ARGS.cc_weight,
                spacing=ARGS.spacing, route_layers=ARGS.route_layers)
     disk_note(out)
     self_f = out / 'selection.json'; old_sel = json.loads(self_f.read_text()) if self_f.exists() else None
